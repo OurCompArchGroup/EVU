@@ -12,6 +12,9 @@ Utility, and YunSuan revisions.
 
 ## Licenses
 
-The project uses the [Mulan Permissive Software License, Version 2](LICENSE).
+Copyright (c) 2026, XiangShan EVU contributors.
+
+This repository is licensed under the [Mulan Permissive Software License, Version 2](LICENSES/LICENSE.MulanPSL2).
 Saturn-derived code carries the [BSD 3-Clause notice](LICENSES/LICENSE.Saturn).
 [`src/common/DelayQueue.scala`](src/common/DelayQueue.scala) refers to the Rocket Chip [SiFive license](LICENSES/LICENSE.SiFive).
+
