@@ -6,98 +6,10 @@ import org.chipsalliance.cde.config._
 import freechips.rocketchip.rocket._
 import freechips.rocketchip.util._
 import freechips.rocketchip.tile._
-import freechips.rocketchip.diplomacy.{BufferParams}
 import xiangshan.evu.exu._
 import xiangshan.evu.insns.{FUSel}
 
 object VectorParams {
-
-  // minParams:
-  // For a very small area-efficient vector unit with iterative
-  // and element-wise functional units
-  def minParams = VectorParams()
-
-  // refParams
-  // For a standard modestly capable small vector unit with
-  // SIMD functional units
-  def refParams = minParams.copy(
-    vlrobEntries = 4,
-    vlissqEntries = 3,
-    vsissqEntries = 3,
-    vxissqEntries = 3,
-    vpissqEntries = 1,
-    vatSz = 5,
-    useSegmentedIMul = true,
-    doubleBufferSegments = true,
-    useScalarFPFMA = false,
-    useSegmentedFPFMA = true,
-    vrfBanking = 8,
-    issStructure = VectorIssueStructure.Shared
-  )
-
-  // dspParams
-  // For a wide high-performance vector unit with multi-issue
-  def dspParams = refParams.copy(
-    issStructure = VectorIssueStructure.Split
-  )
-
-  // genParams:
-  // For a vector unit that performs better on less-optimized
-  // code sequences
-  def genParams = dspParams.copy(
-    issStructure = VectorIssueStructure.Split,
-    vlifqEntries = 16,
-    vlrobEntries = 16,
-    vliqEntries = 4,
-    vsiqEntries = 6
-  )
-
-  // multiFMAParams:
-  // Provides a second sequencer and set of functional units for FMA operations
-  def multiFMAParams = genParams.copy(
-    issStructure = VectorIssueStructure.MultiFMA
-  )
-
-  // multiALUParams:
-  // Provides a second sequencer and set of functional units for integer ALU operations
-  def multiALUParams = genParams.copy(
-    issStructure = VectorIssueStructure.MultiALU
-  )
-
-  // multiMACParams:
-  // Provides a second sequencer and set of functional units for integer ALU+MAC operations
-  def multiMACParams = genParams.copy(
-    issStructure = VectorIssueStructure.MultiMAC
-  )
-
-  // dmaParams:
-  // For a vector unit that only does memcpys, and no arithmetic
-  def dmaParams = VectorParams(
-    vdqEntries = 2,
-    vliqEntries = 4,
-    vsiqEntries = 4,
-    vlifqEntries = 32,
-    vlrobEntries = 4,
-    vsifqEntries = 32,
-    vlissqEntries = 2,
-    vsissqEntries = 1,
-    vrfBanking = 8,
-    useIterativeIMul = true
-  )
-
-  // The parameters below are approximations
-
-  // hwaParams
-  // For a vector unit with limited sequencer slots akin to Hwacha
-  def hwaParams = genParams.copy(
-    vatSz = 3, // 8 mseq Entries
-    vdqEntries = 1,
-    vlissqEntries = 8,
-    vsissqEntries = 8,
-    vxissqEntries = 8,
-    vpissqEntries = 8,
-    hwachaLimiter = Some(8), // sequencer slots
-  )
 
   // lgvParams
   // For a vector unit with very long vector lengths
@@ -111,7 +23,6 @@ object VectorParams {
     vxissqEntries = 8,
     vpissqEntries = 8,
     useSegmentedIMul = true,
-    useScalarFPFMA = false,
     vrfBanking = 8,
     issStructure = VectorIssueStructure.Split
   )
@@ -142,14 +53,13 @@ object VXFunctionalUnitGroups {
     MaskUnitFactory(2),
     BitmanipPipeFactory
   )
-  def integerFUs(idivDoesImul: Boolean = false) = integerALUs ++ Seq(
+  def integerFUs = integerALUs ++ Seq(
     PermuteUnitFactory,
   )
   def integerMAC(pipeDepth: Int, useSegmented: Boolean) = Seq(
     IntegerMultiplyFactory(pipeDepth, useSegmented)
   )
 
-  def sharedFPFMA(pipeDepth: Int) = fpFMA(pipeDepth, segmentedFPFMA = true)
   def fpFMA(pipeDepth: Int, segmentedFPFMA: Boolean) = Seq(
     SIMDFPFMAFactory(pipeDepth, segmentedFPFMA)
   )
@@ -158,13 +68,12 @@ object VXFunctionalUnitGroups {
     FPCmpFactory,
     FPConvFactory,
     VFExp2Factory,
-    FPXX8Factory,
-    FPMXFPFactory,
+    FPLowpConvertFactory(matrixOperandFormats = false),
     FPBF16ConvertFactory,
     FPBF16ArithmeticFactory
   )
 
-  def allFPFUs(fmaPipeDepth: Int, useScalarFPFMA: Boolean, segmentedFPFMA: Boolean,
+  def allFPFUs(fmaPipeDepth: Int, segmentedFPFMA: Boolean,
       parallelFp32Div: Boolean = false) = (
     fpFMA(fmaPipeDepth, segmentedFPFMA) ++ fpMisc(parallelFp32Div)
   )
@@ -174,63 +83,45 @@ sealed trait VectorIssueStructure {
   def generate(params: VectorParams): Seq[VXIssuePathParams]
 }
 
+/** Physical paths, distinct from the RAW/MX/descriptor operation classes. */
+object LowpPath {
+  val Convert = "fp_lowp_cvt"
+  // BF16 arithmetic/conversion plus optional dot and packed product units.
+  val Misc = "fp_lowp_misc"
+  val names = Seq(Convert, Misc)
+}
+
 object VectorIssueStructure {
   import VXFunctionalUnitGroups._
 
   /** Split issue state without duplicating any of the floating-point units. */
   case object SplitFP extends VectorIssueStructure {
+    private def integerGroup(params: VectorParams): Seq[FunctionalUnitFactory] = {
+      val alu = if (params.evuCommandSubset)
+        Seq(IntegerPipeFactory, EvuShiftPipeFactory, BitwisePipeFactory, EvuPermuteUnitFactory)
+      else integerFUs
+      alu :+
+        IntegerMultiplyFactory(params.imaPipeDepth, params.useSegmentedIMul,
+          evuOnly = params.evuCommandSubset && params.useSegmentedIMul)
+    }
     def generate(params: VectorParams) = Seq(
       VXIssuePathParams("int", params.vxissqEntries,
-        Seq(VXSequencerParams("int", integerFUs(params.useIterativeIMul) ++
-          (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))))),
+        Seq(VXSequencerParams("int", integerGroup(params)))),
       VXIssuePathParams("fp_fma", params.vxissqEntries,
-        Seq(VXSequencerParams("fp_fma", Seq(SplitFMAFactory(params.fmaPipeDepth, params.useSegmentedFPFMA))))),
+        Seq(VXSequencerParams("fp_fma", Seq(SplitFMAFactory(params.fmaPipeDepth,
+          params.useSegmentedFPFMA, params.evuCommandSubset))))),
       VXIssuePathParams("fp_cmp", params.vxissqEntries, Seq(VXSequencerParams("fp_cmp", Seq(FPCmpFactory)))),
       VXIssuePathParams("fp_exp", params.vxissqEntries, Seq(VXSequencerParams("fp_exp", Seq(VFExp2Factory)))),
       VXIssuePathParams("fp_div", params.vxissqEntries, Seq(VXSequencerParams("fp_div",
         Seq(if (params.parallelFp32Div) SIMDFPDivSqrtFactory else FPDivSqrtFactory)))),
       VXIssuePathParams("fp_conv", params.vxissqEntries, Seq(VXSequencerParams("fp_conv", Seq(FPConvFactory)))),
-      VXIssuePathParams("fp_xx8", params.vxissqEntries, Seq(VXSequencerParams("fp_xx8", Seq(FPXX8Factory)))),
-      VXIssuePathParams("fp_mxfp", params.vxissqEntries, Seq(VXSequencerParams("fp_mxfp", Seq(FPMXFPFactory)))),
-      VXIssuePathParams("fp_bf16", params.vxissqEntries, Seq(VXSequencerParams("fp_bf16",
+      VXIssuePathParams(LowpPath.Convert, params.vxissqEntries, Seq(VXSequencerParams(LowpPath.Convert,
+        Seq(FPLowpConvertFactory(params.matrixOperandFormats))))),
+      VXIssuePathParams(LowpPath.Misc, params.vxissqEntries, Seq(VXSequencerParams(LowpPath.Misc,
         Seq(FPBF16ConvertFactory, FPBF16ArithmeticFactory) ++
-          (if (params.matrixOperandFormats) Seq(FPMatrixOperandFactory, FPMatrixBlockDotFactory) else Nil) ++
+          (if (params.matrixOperandFormats) Seq(FPMatrixBlockDotFactory) else Nil) ++
           (if (params.packedE4M3Product) Seq(FPPackedE4M3ProductFactory) else Nil))))
     )
-  }
-
-  case object Unified extends VectorIssueStructure {
-    def generate(params: VectorParams) = {
-      val fp_int_path = VXIssuePathParams(
-        name = "fp_int",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("fp_int", (
-            integerFUs(params.useIterativeIMul) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul)) ++
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div)
-          ))
-        )
-      )
-      Seq(fp_int_path)
-    }
-  }
-
-  case object Shared extends VectorIssueStructure {
-    def generate(params: VectorParams) = {
-      val fp_int_path = VXIssuePathParams(
-        name = "fp_int",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul)),
-          VXSequencerParams("fp",
-            allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
-          )
-        )
-      )
-      Seq(fp_int_path)
-    }
   }
 
   case object Split extends VectorIssueStructure {
@@ -239,7 +130,7 @@ object VectorIssueStructure {
         name = "int",
         depth = params.vxissqEntries,
         seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul))
+          VXSequencerParams("int", integerFUs)
         )
       )
       val fp_path = VXIssuePathParams(
@@ -247,78 +138,9 @@ object VectorIssueStructure {
         depth = params.vxissqEntries,
         seqs = Seq(
           VXSequencerParams("fp",
-          allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
+          allFPFUs(params.fmaPipeDepth, params.useSegmentedFPFMA, params.parallelFp32Div) ++
+            integerMAC(params.imaPipeDepth, params.useSegmentedIMul)
           )
-        )
-      )
-      Seq(int_path, fp_path)
-    }
-  }
-
-  case object MultiFMA extends VectorIssueStructure {
-    def generate(params: VectorParams) = {
-      require(!params.useScalarFPFMA)
-      val int_path = VXIssuePathParams(
-        name = "int",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("int", integerFUs(params.useIterativeIMul))
-        )
-      )
-      val fp_path = VXIssuePathParams(
-        name = "fp",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("fp0",
-          allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div) ++
-            (if (params.useIterativeIMul) Nil else integerMAC(params.imaPipeDepth, params.useSegmentedIMul))
-          ),
-          VXSequencerParams("fp1", fpFMA(params.fmaPipeDepth, params.useSegmentedFPFMA))
-        )
-      )
-      Seq(int_path, fp_path)
-    }
-  }
-
-  case object MultiALU extends VectorIssueStructure {
-    def generate(params: VectorParams) = {
-      require(!params.useIterativeIMul && params.useSegmentedIMul)
-      val int_path = VXIssuePathParams(
-        name = "int",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
-          VXSequencerParams("int1", integerALUs)
-        )
-      )
-      val fp_path = VXIssuePathParams(
-        name = "fp",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div))
-        )
-      )
-      Seq(int_path, fp_path)
-    }
-  }
-
-  case object MultiMAC extends VectorIssueStructure {
-    def generate(params: VectorParams) = {
-      require(!params.useIterativeIMul && params.useSegmentedIMul)
-      val int_path = VXIssuePathParams(
-        name = "int",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("int0", integerFUs(false) ++ integerMAC(params.imaPipeDepth, true)),
-          VXSequencerParams("int1", integerALUs ++ integerMAC(params.imaPipeDepth, true))
-        )
-      )
-      val fp_path = VXIssuePathParams(
-        name = "fp",
-        depth = params.vxissqEntries,
-        seqs = Seq(
-          VXSequencerParams("fp", allFPFUs(params.fmaPipeDepth, params.useScalarFPFMA, params.useSegmentedFPFMA, params.parallelFp32Div))
         )
       )
       Seq(int_path, fp_path)
@@ -342,9 +164,8 @@ case class VectorParams(
   // Scatter-gather engine params
   vsgPorts: Int = 8,
   vsgifqEntries: Int = 4,
-  vsgBuffers: Int = 3,
 
-  // Load/store/execute/permute/maskindex issue queues
+  // Load/store/execute/permute issue queues
   vlissqEntries: Int = 0,
   vsissqEntries: Int = 0,
   vxissqEntries: Int = 0,
@@ -356,29 +177,13 @@ case class VectorParams(
   externalCommandTags: Boolean = false,
 
   useSegmentedIMul: Boolean = false,
-  useScalarFPFMA: Boolean = true,       // Use shared scalar FPU all non-FMA FP instructions
-  useIterativeIMul: Boolean = false,
   useSegmentedFPFMA: Boolean = true,
   fmaPipeDepth: Int = 4,
   imaPipeDepth: Int = 4,
 
-  // for comparisons only
-  hazardingMultiplier: Int = 0,
-  hwachaLimiter: Option[Int] = None,
-  enableChaining: Boolean = true,
-  pipelinedVatClear: Boolean = false,
-  latencyInject: Boolean = false,
-  enableDAE: Boolean = true,
-  enableOOO: Boolean = true,
-  enableScalarVectorAddrDisambiguation: Boolean = true,
-
-  doubleBufferSegments: Boolean = false,
-  bufferStdata: Boolean = false, // adds a buffer between the backend and store segmenter
-
   vrfBanking: Int = 8,
   debugVrf: Boolean = false,
   diagnosticCounters: Boolean = false,
-  externalConversionOperands: Boolean = false,
   reductionContexts: Int = 1,
   fmaOrdinaryContexts: Int = 1,
   parallelFp32Div: Boolean = false,
@@ -394,17 +199,24 @@ case class VectorParams(
   matrixOperandFormats: Boolean = false,
   packedE4M3Product: Boolean = false,
 
-  issStructure: VectorIssueStructure = VectorIssueStructure.Unified,
+  issStructure: VectorIssueStructure = VectorIssueStructure.Split,
 
-  tlBuffer: BufferParams = BufferParams.default,
+  // Only EvuSaturnParams supplies the restricted xv.* instruction stream.
+  evuCommandSubset: Boolean = false,
 ) {
-  def supported_ex_insns = issStructure.generate(this).map(_.insns).flatten
 
   require(dLen >= 64, "dLen must be >= 64")
   require(fmaOrdinaryContexts >= 1 && fmaOrdinaryContexts <= 2)
   require((dLen & (dLen - 1)) == 0, "dLen must be power of 2")
   require(mLen >= 64 && mLen <= 512, "mLen must be >= 64 and <= 512")
   require((mLen & (mLen - 1)) == 0, "mLen must be power of 2")
+}
+
+// All load and execute tails converge on the write-completion tracker.
+object VatRelease {
+  val Writeback = 0
+  val Store = 1
+  val Count = 2
 }
 
 case object VectorParamsKey extends Field[VectorParams]
@@ -439,15 +251,12 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   }
   def lsiqIdBits = log2Ceil(vParams.vliqEntries.max(vParams.vsiqEntries))
   val debugIdSz = 16
-  def nRelease = vParams.issStructure.generate(vParams).map(_.seqs.size).reduce(_+_) + 2 // load/stores
+  def nRelease = VatRelease.Count
 
   def getEgId(vreg: UInt, eidx: UInt, eew: UInt, bitwise: Bool): UInt = {
     val base = vreg << log2Ceil(egsPerVReg)
     val off = eidx >> Mux(bitwise, log2Ceil(dLen).U, (log2Ceil(dLenB).U - eew))
     base +& off
-  }
-  def getByteId(vreg: UInt, eidx: UInt, eew: UInt): UInt = {
-    Cat(getEgId(vreg, eidx, eew, false.B), (eidx << eew)(log2Ceil(dLenB)-1,0))
   }
 
   def eewByteMask(eew: UInt, validEews: Seq[Int] = Seq(0, 1, 2)) = validEews.map { e =>
@@ -477,8 +286,6 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
 
   def maxPosUInt(sew: Int) = Cat(0.U, ~(0.U(((8 << sew)-1).W)))
   def minNegUInt(sew: Int) = Cat(1.U,   0.U(((8 << sew)-1).W))
-  def maxPosSInt(sew: Int) = ((BigInt(1) << ((8 << sew)-1))-1).S
-  def minNegSInt(sew: Int) = (-(BigInt(1) << ((8 << sew)-1))).S
   def maxPosFPUInt(sew: Int) = {
     val expBits = Seq(4, 5, 8)(sew)
     val fracBits = (8 << sew) - expBits - 1
@@ -491,15 +298,17 @@ trait HasVectorParams extends HasVectorConsts { this: HasCoreParameters =>
   }
   def get_arch_mask(reg: UInt, emul: UInt) = VecInit.tabulate(4)({ lmul =>
     FillInterleaved(1 << lmul, UIntToOH(reg >> lmul)((32>>lmul)-1,0))
-  })(emul)
-  def log2_up(f: UInt, max: Int) = VecInit.tabulate(max)({nf => log2Ceil(nf+1).U})(f)
-
-  def hazardMultiply(mask: UInt): UInt = if (vParams.hazardingMultiplier == 0) { mask } else {
-    require((1 << vParams.hazardingMultiplier) <= egsTotal)
-    VecInit(mask.asBools.grouped(1 << vParams.hazardingMultiplier).map { g =>
-      Fill(1 << vParams.hazardingMultiplier, g.orR)
-    }.toSeq).asUInt
+  })(emul.pad(2)(1, 0))
+  // EVU transfers exactly one field, including strided transfers. Keep LMUL.
+  def memoryRegisterMask(inst: VectorIssueInst): UInt = {
+    if (vParams.evuCommandSubset) get_arch_mask(inst.rd, inst.emul)
+    else VecInit.tabulate(32) { i =>
+      val group = i.U >> inst.emul
+      val base = inst.rd >> inst.emul
+      group >= base && group <= (base + inst.nf)
+    }.asUInt
   }
+  def log2_up(f: UInt, max: Int) = VecInit.tabulate(max)({nf => log2Ceil(nf+1).U})(f)
 
   def get_vm_mask(mask_resp: UInt, eidx: UInt, eew: UInt, len: Int) = {
     val lenOffBits = log2Ceil(len / 8)

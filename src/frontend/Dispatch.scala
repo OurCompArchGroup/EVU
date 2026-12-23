@@ -32,14 +32,6 @@ class VectorDispatcher(implicit p: Parameters) extends CoreModule()(p) with HasV
   when(io.dis.fire) { debug_id_ctr := debug_id_ctr + 1.U }
   val vat_available = WireDefault(true.B)
 
-  val hwacha_limiter = vParams.hwachaLimiter.map(n => Module(new HwachaLimiter(n)))
-  hwacha_limiter.foreach { h =>
-    h.io.inst := issue_inst
-    h.io.fire := io.issue.fire
-    h.io.vat_release.foreach(_ := false.B)
-  }
-  val hwacha_block = hwacha_limiter.map(_.io.block).getOrElse(false.B)
-
   if (vParams.externalCommandTags) {
     issue_inst.vat := io.issue.bits.vat
     io.vat_head := io.commandHead.get
@@ -69,9 +61,9 @@ class VectorDispatcher(implicit p: Parameters) extends CoreModule()(p) with HasV
     }
   }
 
-  io.issue.ready := vat_available && io.dis.ready   && (!issue_inst.vmu || io.mem.ready) && !hwacha_block
-  io.dis.valid   := vat_available && io.issue.valid && (!issue_inst.vmu || io.mem.ready) && !hwacha_block
-  io.mem.valid   := vat_available && io.issue.valid && io.dis.ready && issue_inst.vmu    && !hwacha_block
+  io.issue.ready := vat_available && io.dis.ready   && (!issue_inst.vmu || io.mem.ready)
+  io.dis.valid   := vat_available && io.issue.valid && (!issue_inst.vmu || io.mem.ready)
+  io.mem.valid   := vat_available && io.issue.valid && io.dis.ready && issue_inst.vmu
 
   val move_to_scalar = (
     (io.issue.bits.funct3 === OPMVV && io.issue.bits.opmf6 === OPMFunct6.wrxunary0 && io.issue.bits.rs1 === 0.U) ||
@@ -80,11 +72,6 @@ class VectorDispatcher(implicit p: Parameters) extends CoreModule()(p) with HasV
   when (move_to_scalar) {
     issue_inst.vconfig.vl := 1.U
     issue_inst.vstart := 0.U
-  }
-
-  // This resolves a false critical path from PTC fissioning of VL to the scalar-resp VL check
-  when (io.issue.bits.fission_vl.valid) {
-    issue_inst.vconfig.vl := io.issue.bits.fission_vl.bits
   }
 
   // Strided with stride = 1 << eew is just unit-strided
@@ -131,11 +118,4 @@ class VectorDispatcher(implicit p: Parameters) extends CoreModule()(p) with HasV
   io.mem.bits.fast_sg := issue_inst.fast_sg
   io.mem.bits.debug_id := issue_inst.debug_id
   io.mem.bits.vat := issue_inst.vat
-
-
-  for (r <- io.vat_release) {
-    when (r.valid) {
-      hwacha_limiter.foreach(_.io.vat_release(r.bits) := true.B)
-    }
-  }
 }

@@ -30,7 +30,6 @@ class RecFNToINDynamic(expWidth: Int, sigWidth: Int, intWidths: Seq[Int]) extend
   //------------------------------------------------------------------------
   //------------------------------------------------------------------------
   val roundingMode_near_even   = (io.roundingMode === round_near_even)
-  val roundingMode_minMag      = (io.roundingMode === round_minMag)
   val roundingMode_min         = (io.roundingMode === round_min)
   val roundingMode_max         = (io.roundingMode === round_max)
   val roundingMode_near_maxMag = (io.roundingMode === round_near_maxMag)

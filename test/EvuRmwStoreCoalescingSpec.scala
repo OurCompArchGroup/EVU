@@ -13,21 +13,18 @@ class EvuRmwStoreHarness(ep: EvuParams) extends Module {
     val client = Flipped(new EvuLineMemoryIO(ep))
     val memory = new EvuLineMemoryIO(ep)
     val flush = Input(Bool())
-    val drain = Input(Bool())
     val busy = Output(Bool())
     val baseReturning = Output(Bool())
     val merged = Output(Bool())
   })
   val lines = Module(new EvuVmuLineCoalescer(ep))
   val tags = Module(new EvuMemoryTagRouter(ep))
-  val adapter = Module(new EvuHbl2LineAdapter(ep, alignedOnly = true))
+  val adapter = Module(new EvuHbl2LineAdapter(ep, coalescedLines = true))
   lines.io.client <> io.client
   tags.io.client <> lines.io.memory
   adapter.io.client <> tags.io.memory
   io.memory <> adapter.io.memory
   lines.io.flush := io.flush
-  lines.io.drain := io.drain
-  lines.io.storePending := false.B
   tags.io.flush := io.flush
   tags.io.adapterBusy := adapter.io.busy
   adapter.io.flush := io.flush
@@ -44,7 +41,6 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
       test(new EvuRmwStoreHarness(EvuParams(enable = true)))
         .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
           dut.io.flush.poke(false.B)
-          dut.io.drain.poke(false.B)
           dut.io.client.req.valid.poke(false.B)
           dut.io.client.resp.ready.poke(false.B)
           dut.io.memory.req.ready.poke(false.B)
@@ -140,7 +136,6 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
       test(new EvuRmwStoreHarness(EvuParams(enable = true)))
         .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
           dut.io.flush.poke(false.B)
-          dut.io.drain.poke(false.B)
           dut.io.client.req.valid.poke(false.B)
           dut.io.client.resp.ready.poke(false.B)
           dut.io.memory.req.ready.poke(false.B)
@@ -245,13 +240,147 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
     }
   }
 
+  for (error <- Seq(false, true); aligned <- Seq(false, true)) {
+    it should s"retain a same-line reader joining on the return cycle (error=$error, aligned=$aligned)" in {
+      test(new EvuVmuLineCoalescer(EvuParams(enable = true), alignedLines = aligned))
+        .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+          val req = dut.io.client.req
+          val resp = dut.io.client.resp
+          val mem = dut.io.memory
+          dut.io.flush.poke(false.B)
+          mem.req.ready.poke(true.B)
+          mem.resp.valid.poke(false.B)
+          resp.ready.poke(true.B)
+          req.valid.poke(true.B)
+          req.bits.jobId.poke(0.U)
+          req.bits.epoch.poke(0.U)
+          req.bits.tag.poke(3.U)
+          req.bits.addr.poke(128.U)
+          req.bits.bytes.poke((if (aligned) 64 else 4).U)
+          req.bits.mask.poke(15.U)
+          req.bits.data.poke(0.U)
+          req.bits.fullLineData.poke(false.B)
+          req.bits.write.poke(false.B)
+          req.ready.expect(true.B)
+          dut.clock.step()
+          req.valid.poke(false.B)
+          mem.req.valid.expect(true.B)
+          mem.req.bits.write.expect(false.B)
+          val busTag = mem.req.bits.tag.peek().litValue
+          dut.clock.step()
+
+          val line = BigInt("89abcdef01234567", 16)
+          val fault = if (error) EvuFault.Bus else EvuFault.None
+          mem.resp.bits.tag.poke(busTag.U)
+          mem.resp.bits.data.poke(line.U)
+          mem.resp.bits.error.poke(error.B)
+          mem.resp.bits.fault.poke(fault)
+          mem.resp.valid.poke(true.B)
+          req.valid.poke(true.B)
+          req.bits.tag.poke(1.U)
+          req.bits.addr.poke((if (aligned) 128 else 132).U)
+          req.ready.expect(true.B)
+          dut.io.loadMerge.expect(true.B)
+          mem.resp.ready.expect(true.B)
+          def checkResponse(tag: Int, data: BigInt): Unit = {
+            mem.req.valid.expect(false.B)
+            resp.valid.expect(true.B)
+            resp.bits.tag.expect(tag.U)
+            resp.bits.data.expect(data.U)
+            resp.bits.error.expect(error.B)
+            resp.bits.fault.expect(fault)
+          }
+          if (aligned) resp.valid.expect(false.B) else checkResponse(3, line)
+          dut.clock.step()
+          req.valid.poke(false.B)
+          mem.resp.valid.poke(false.B)
+          mem.resp.bits.data.poke(0.U)
+          mem.resp.bits.error.poke(false.B)
+          mem.resp.bits.fault.poke(EvuFault.None)
+          resp.ready.poke(false.B)
+          val secondRead = if (aligned) line else line >> 32
+          checkResponse(1, secondRead)
+          dut.clock.step(3)
+          resp.ready.poke(true.B)
+          checkResponse(1, secondRead)
+          dut.clock.step()
+          if (aligned) {
+            checkResponse(3, line)
+            dut.clock.step()
+          }
+          resp.valid.expect(false.B)
+          mem.req.valid.expect(false.B)
+          dut.io.busy.expect(false.B)
+        }
+    }
+  }
+
+  it should "merge on the Get grant but never change the payload of a departing Put" in {
+    test(new EvuVmuLineCoalescer(EvuParams(enable = true), alignedLines = true))
+      .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+        val req = dut.io.client.req
+        val mem = dut.io.memory
+        dut.io.flush.poke(false.B)
+        dut.io.client.resp.ready.poke(true.B)
+        mem.req.ready.poke(true.B)
+        mem.resp.valid.poke(false.B)
+        mem.resp.bits.data.poke(0.U)
+        mem.resp.bits.error.poke(false.B)
+        mem.resp.bits.fault.poke(EvuFault.None)
+        req.valid.poke(true.B)
+        req.bits.write.poke(true.B)
+        req.bits.epoch.poke(0.U)
+        req.bits.addr.poke(128.U)
+        req.bits.bytes.poke(64.U)
+        req.bits.fullLineData.poke(false.B)
+        def offer(i: Int): Unit = {
+          req.bits.jobId.poke(i.U)
+          req.bits.tag.poke(i.U)
+          req.bits.mask.poke((1 << i).U)
+          req.bits.data.poke((0xab << (i * 8)).U)
+        }
+        offer(0)
+        req.ready.expect(true.B)
+        dut.clock.step()
+        offer(1)
+        mem.req.valid.expect(true.B)
+        mem.req.bits.write.expect(false.B)
+        val tag = mem.req.bits.tag.peek().litValue
+        req.ready.expect(true.B)
+        dut.clock.step()
+        req.valid.poke(false.B)
+        mem.resp.valid.poke(true.B)
+        mem.resp.bits.tag.poke(tag.U)
+        mem.resp.ready.expect(true.B)
+        dut.clock.step()
+        mem.resp.valid.poke(false.B)
+        offer(2)
+        req.valid.poke(true.B)
+        mem.req.valid.expect(true.B)
+        mem.req.bits.write.expect(true.B)
+        mem.req.bits.mask.expect(3.U)
+        mem.req.bits.data.expect(0xabab.U)
+        req.ready.expect(false.B)
+        dut.clock.step()
+        req.ready.expect(false.B)
+        mem.resp.valid.poke(true.B)
+        dut.clock.step()
+        mem.resp.valid.poke(false.B)
+        for (i <- 0 to 1) {
+          req.ready.expect(false.B)
+          dut.io.client.resp.valid.expect(true.B)
+          dut.io.client.resp.bits.tag.expect(i.U)
+          dut.clock.step()
+        }
+        req.ready.expect(true.B)
+      }
+  }
+
   for (conflict <- Seq("overlapping_store", "different_epoch", "dependent_load")) {
     it should s"keep a $conflict ordered through the RMW Get and final Put Ack" in {
       test(new EvuVmuLineCoalescer(EvuParams(enable = true)))
         .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
           dut.io.flush.poke(false.B)
-          dut.io.drain.poke(false.B)
-          dut.io.storePending.poke(false.B)
           dut.io.client.req.valid.poke(false.B)
           dut.io.client.resp.ready.poke(true.B)
           dut.io.memory.req.ready.poke(false.B)

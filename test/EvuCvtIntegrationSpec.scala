@@ -131,9 +131,10 @@ class EvuCvtIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester with 
       case freechips.rocketchip.tile.MaxHartIdBits => 1
       case freechips.rocketchip.rocket.PgLevels => 3
     }
-    val forwarding = !sys.env.get("EVU_CVT_DISABLE_FORWARDING").contains("1")
+    val profile = sys.env.getOrElse("EVU_CVT_FORWARDING_PROFILE", "compact")
+    require(Set("compact", "base")(profile), s"Unknown forwarding profile: $profile")
     val ep = EvuParams(enable = true, enableDifftest = true,
-      extendedResultForwarding = forwarding, shortResultForwarding = forwarding)
+      extendedResultForwarding = profile == "compact", shortResultForwarding = profile == "compact")
     test(LazyModule(new EvuCvtIntegrationShell(ep)).module)
       .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         dut.clock.setTimeout(200000)
@@ -565,7 +566,7 @@ class EvuCvtIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester with 
         checkReg(8, (sentinel & ~mask(32)) | 0x7fc00000, "sqrt invalid and tail")
         completionOrder.size shouldBe (commands - 2)
         assert(scenarios >= 180 && comparisons > 90000 && requests > 0)
-        println(s"EVU_CVT_INTEGRATION_PASS operations=${ops.size} scenarios=$scenarios byteComparisons=$comparisons commands=$commands memoryRequests=$requests cycles=$cycles forwarding=$forwarding")
+        println(s"EVU_CVT_INTEGRATION_PASS operations=${ops.size} scenarios=$scenarios byteComparisons=$comparisons commands=$commands memoryRequests=$requests cycles=$cycles forwarding=$profile")
       }
   }
 }

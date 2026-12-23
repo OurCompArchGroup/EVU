@@ -29,7 +29,7 @@ class PipelinedFunctionalUnitIO(depth: Int)(implicit p: Parameters) extends Func
 
 class IterativeFunctionalUnitIO(implicit p: Parameters) extends FunctionalUnitIO {
   val write = Decoupled(new VectorWrite(dLen))
-  val hazard = Output(Valid(new PipeHazard(10)))
+  val hazard = Output(Valid(new PipeHazard))
   val acc = Output(Bool())
   val tail = Output(Bool())
 

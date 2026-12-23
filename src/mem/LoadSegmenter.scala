@@ -8,7 +8,42 @@ import freechips.rocketchip.util._
 import freechips.rocketchip.tile._
 import xiangshan.evu.common._
 
-class LoadSegmenter(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
+/** Advance by one register beat, independently of the memory stride. The line
+  * compactor uses tail=0 for a beat ending exactly at the group boundary. */
+private[mem] trait SingleFieldBeats extends HasVectorParams { this: CoreModule =>
+  def singleFieldBeat(op: VectorMemMacroOp, valid: Bool, port: DecoupledIO[CompactorReq]): (Bool, Bool) = {
+    when(valid) { assert(op.seg_nf === 0.U, "EVU memory supports one field") }
+    // The queue retains the operation through the last handshake. Prepare
+    // the byte range once, independently of the compactor and its occupancy.
+    val active = RegInit(false.B)
+    val start = op.vstart << op.elem_size
+    val lastElement = Mux(op.vl.orR, op.vl - 1.U, 0.U) << op.elem_size
+    // Capture both bounds independently. Computing a remaining count here
+    // would put two subtractions and a clamp behind the queue's VL mux.
+    val line = Reg(UInt((lastElement.getWidth - mLenOffBits).W))
+    val lastLine = Reg(chiselTypeOf(line))
+    val offset = Reg(UInt(mLenOffBits.W))
+    val limit = Reg(UInt(mLenOffBits.W))
+    val last = line >= lastLine
+    when(!active && valid) {
+      active := true.B
+      offset := start(mLenOffBits - 1, 0)
+      limit := (op.vl << op.elem_size)(mLenOffBits - 1, 0)
+      line := start >> mLenOffBits
+      lastLine := lastElement >> mLenOffBits
+    } .elsewhen(port.fire) {
+      active := !last
+      offset := 0.U
+      line := line + 1.U
+    }
+    when(active) { assert(valid, "Segment operation withdrawn before its last beat") }
+    port.bits.head := offset
+    port.bits.tail := Mux(last, limit, 0.U)
+    (active, port.fire && last)
+  }
+}
+
+class LoadSegmenter(implicit p: Parameters) extends CoreModule()(p) with SingleFieldBeats {
   val io = IO(new Bundle {
     val valid = Input(Bool())
     val done = Output(Bool())
@@ -23,71 +58,10 @@ class LoadSegmenter(implicit p: Parameters) extends CoreModule()(p) with HasVect
     })
   })
 
-  val segbuf = Module(new LoadSegmentBuffer(vParams.doubleBufferSegments))
-
-  val r_eidx = Reg(UInt(log2Ceil(maxVLMax).W))
-  val r_head = RegInit(true.B)
-  val r_sidx = Reg(UInt(3.W))
-  val eidx = Mux(r_head, io.op.vstart, r_eidx)
-  val sidx = Mux(r_head, io.op.segstart, r_sidx)
-
-  val mem_size = io.op.elem_size
-  val incr = (mLenB.U - (Mux(io.op.seg_nf === 0.U, eidx, sidx) << mem_size)(mLenOffBits-1,0)) >> mem_size
-  val eidx_incr = Mux(io.op.seg_nf =/= 0.U, 1.U, incr)
-  val sidx_incr = incr
-  val next_eidx = eidx +& eidx_incr
-  val next_sidx = sidx +& sidx_incr
-
-  val sidx_tail = next_sidx > io.op.seg_nf
-  val eidx_tail = next_eidx >= io.op.vl
-
-  when (io.op.seg_nf === 0.U) {
-    io.compactor.valid := io.valid && !segbuf.io.busy && io.resp.ready
-    io.compactor.bits.head := eidx << mem_size
-    io.compactor.bits.tail := Mux(eidx_tail, io.op.vl << mem_size, 0.U)
-  } .otherwise {
-    io.compactor.valid := io.valid && segbuf.io.in.ready
-    io.compactor.bits.head := sidx << mem_size
-    io.compactor.bits.tail := Mux(sidx_tail, (io.op.nf +& 1.U) << mem_size, 0.U)
-  }
-
-  segbuf.io.in.valid := io.valid && io.op.seg_nf =/= 0.U && io.compactor.ready
-  segbuf.io.in.bits.eew := mem_size
-  segbuf.io.in.bits.nf := io.op.nf
-  segbuf.io.in.bits.data := io.compactor_data
-  segbuf.io.in.bits.eidx := eidx
-  segbuf.io.in.bits.sidx := sidx
-  segbuf.io.in.bits.sidx_tail := sidx_tail
-  segbuf.io.in.bits.tail := eidx_tail
-  segbuf.io.in.bits.segstart := io.op.segstart
-  segbuf.io.in.bits.debug_id := io.op.debug_id
-
-  segbuf.io.out.ready := io.resp.ready
-
-  io.resp.valid := Mux(segbuf.io.busy,
-    segbuf.io.out.valid,
-    io.compactor.ready && io.valid && io.op.seg_nf === 0.U)
-  io.resp.bits.data := Mux(segbuf.io.busy, segbuf.io.out.bits.data, io.compactor_data)
-  io.resp.bits.debug_id := Mux(segbuf.io.busy, segbuf.io.out.bits.debug_id, io.op.debug_id)
-
-
-  val seg_ready = Mux(io.op.seg_nf === 0.U,
-    !segbuf.io.busy && io.compactor.ready && io.resp.ready,
-    segbuf.io.in.ready && io.compactor.ready && sidx_tail)
-
-  when (segbuf.io.in.fire) {
-
-    r_head := false.B
-    when (r_head) { r_eidx := io.op.vstart }
-    r_sidx := next_sidx
-    when (next_sidx > io.op.nf) {
-      r_sidx := 0.U
-    }
-  }
-  io.done := false.B
-  when (seg_ready && io.valid) {
-    r_head := eidx_tail
-    r_eidx := next_eidx
-    io.done := eidx_tail
-  }
+  val (active, done) = singleFieldBeat(io.op, io.valid, io.compactor)
+  io.compactor.valid := active && io.resp.ready
+  io.resp.valid := active && io.compactor.ready
+  io.resp.bits.data := io.compactor_data
+  io.resp.bits.debug_id := io.op.debug_id
+  io.done := done
 }

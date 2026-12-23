@@ -26,7 +26,7 @@ class EvuAreaTop(val ep: EvuParams,
   lazy val module = new EvuAreaTopImp(this)
 }
 
-class EvuAreaTopImp(outer: EvuAreaTop)(implicit p: Parameters) extends LazyModuleImp(outer) {
+class EvuAreaTopImp(outer: EvuAreaTop) extends LazyModuleImp(outer) {
   override def desiredName: String = "EvuAreaTop"
   private val ep = outer.ep
   private val (bus, edge) = outer.boundary.in.head

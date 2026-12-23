@@ -18,9 +18,8 @@ object EvuLowPrecision {
   case class Entry(opcode: Int, funct6: Int, subop: Option[Int], format: Int,
       decode: Boolean, scaled: Boolean, sourceBits: Int, destinationBits: Int,
       capabilityBit: Int, bf16Arithmetic: Boolean = false) {
-    val family: String =
-      if (opcode == packedProductOpcode) "packed-product"
-      else if (bf16Arithmetic) "bf16-arithmetic" else if (format == 5) "bf16" else if (scaled) "mx" else "raw"
+    def isConversion: Boolean = !bf16Arithmetic && opcode != packedProductOpcode
+    def isBf16Conversion: Boolean = isConversion && format == 5
     def matches(f6: UInt, rs1: UInt): Bool =
       f6 === funct6.U && subop.map(s => rs1 === s.U).getOrElse(true.B)
   }
@@ -63,16 +62,11 @@ object EvuLowPrecision {
     lmul === 0.U && dest =/= source2 && Mux(unary(op), source1 === 0.U, dest =/= source1)
   def backend(funct3: UInt, funct6: UInt, rs1: UInt): Bool =
     funct3 === VectorConsts.OPIVV && selected(funct6, rs1, _ => true)
-  def decode(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.decode)
   def scaledBackend(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.scaled)
   def arithmeticBackend(f3: UInt, f6: UInt): Bool =
     f3 === VectorConsts.OPIVV && (f6 === bf16AddFunct6.U || f6 === bf16MulFunct6.U || f6 === packedProductFunct6.U)
   def packed(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.destinationBits == 4)
-  def sourcePacked(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.sourceBits == 4)
-  def brainFloat(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.format == 5)
-  def format(f6: UInt, rs1: UInt): UInt = field(f6, rs1, _.format)
-  def sourceBits(f6: UInt, rs1: UInt): UInt = field(f6, rs1, _.sourceBits)
-  def destinationBits(f6: UInt, rs1: UInt): UInt = field(f6, rs1, _.destinationBits)
+  def bf16Conversion(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.isBf16Conversion)
   def sourceEew(f6: UInt, rs1: UInt): UInt = field(f6, rs1, e => log2Ceil(e.sourceBits.max(8) / 8))
   def destinationEew(f6: UInt, rs1: UInt): UInt = field(f6, rs1, e => log2Ceil(e.destinationBits.max(8) / 8))
   def encode(cmd: EvuCommand): UInt = Mux1H(entries.map { e =>

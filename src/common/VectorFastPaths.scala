@@ -21,6 +21,10 @@ object VectorFastPaths extends HasVectorConsts {
 
   def minMaxTreeDepth(datapath: Int): Int = math.max(2, log2Ceil(datapath / 32))
 
+  // Issue first captures the operands in pipe(0). A direct reduction also
+  // compares the tree result with its scalar seed on the following edge.
+  def minMaxLatency(datapath: Int): Int = 1 + minMaxTreeDepth(datapath)
+
   def singleGroupMinMaxInstruction(inst: VectorIssueInst, datapath: Int, enabled: Boolean): Bool =
     enabled.B && !inst.vmu && inst.funct3 === OPFVV &&
       inst.opff6.isOneOf(OPFFunct6.fredmin, OPFFunct6.fredmax) &&
@@ -35,14 +39,19 @@ object VectorFastPaths extends HasVectorConsts {
     val offset = Mux(inst.funct3 === OPIVX, inst.rs1_data, inst.imm5)
     val elements = (datapath / 8).U >> inst.vconfig.vtype.vsew
     val length = inst.vconfig.vl
+    // A nonempty single-group slide cannot use an offset >= datapath/8.
+    // Check high bits separately so an XLEN offset never enters the adder.
+    val bits = log2Ceil(datapath / 8)
+    val local = offset(bits - 1, 0)
+    val end = local +& length(bits, 0)
     val up = inst.opif6 === OPIFunct6.slideup
     enabled.B && !inst.vmu && inst.funct3.isOneOf(OPIVI, OPIVX) &&
       inst.opif6.isOneOf(OPIFunct6.slideup, OPIFunct6.slidedown) &&
       inst.vm && inst.vstart === 0.U && length =/= 0.U &&
       inst.vconfig.vtype.vsew <= 2.U && length <= elements &&
       length <= inst.vconfig.vtype.vlMax &&
-      Mux(up, offset < length,
-        (length +& offset) <= elements && (length +& offset) <= inst.vconfig.vtype.vlMax)
+      !(offset >> bits).orR && Mux(up, local < length,
+        end <= elements && end <= inst.vconfig.vtype.vlMax)
   }
 
   def shiftGroup(data: UInt, offset: UInt, sew: UInt, up: Bool, datapath: Int): UInt = {

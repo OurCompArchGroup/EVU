@@ -31,13 +31,14 @@ class EvuShortReadHarness(factory: FunctionalUnitFactory, operand: Int)(implicit
     val data = Output(UInt(dLen.W))
   })
   val insns = VXSequencerParams("short-read-test", Seq(factory)).insns
-  val seq = Module(new ExecuteSequencer(insns, 4, 1, resultForwarding = true))
+  val depth = if (factory == FPCmpFactory) VectorFastPaths.minMaxLatency(dLen) else 4
+  val seq = Module(new ExecuteSequencer(insns, depth, 1, resultForwarding = true))
   seq.amaxWaw.foreach { port =>
     port.onlyDisjoint := io.amaxDisjoint.get
     io.amaxHeadIssued.get := port.headIssued
   }
   seq.io.dis <> io.command
-  seq.io.dis_stall := false.B
+  seq.io.queuedWrites := 0.U // This harness supplies only the active EG mask.
   seq.io.older_writes := io.olderWrites
   seq.io.older_reads := io.olderReads
   seq.io.vat_head := 0.U
@@ -101,10 +102,9 @@ class EvuShortStoreHarness()(implicit p: Parameters) extends CoreModule with Has
   })
   val seq = Module(new StoreSequencer(resultForwarding = true))
   seq.io.dis <> io.command
-  seq.io.dis_stall := false.B
+  seq.io.queuedWrites := 0.U // This harness supplies only the active EG mask.
   seq.io.older_writes := io.olderWrites
   seq.io.older_reads := 0.U
-  seq.io.vat_head := 0.U
   seq.io.iss.ready := io.ready
   seq.io.rvm.ready := false.B
   seq.io.rvm_resp := 0.U
@@ -151,7 +151,10 @@ class EvuShortProducerHarness(reduction: Boolean, blockAmax: Boolean = false)(im
     val forwardable = Output(Bool())
     val bypass = Output(Valid(UInt(512.W)))
   })
-  val unit = Module(new ExecutionUnit(Seq(if (reduction) FPCmpFactory else FPXX8Factory), "short_producer"))
+  private val convert = FPLowpConvertFactory(matrixOperandFormats = false)
+  val writeLatency = if (reduction) VectorFastPaths.minMaxLatency(dLen) else convert.latency
+  val unit = Module(new ExecutionUnit(Seq(if (reduction) FPCmpFactory else convert), "short_producer"))
+  unit.packIn.foreach(in => in := 0.U.asTypeOf(in))
   unit.io.iss.valid := io.issue
   unit.io.iss.bits := 0.U.asTypeOf(unit.io.iss.bits)
   val op = unit.io.iss.bits
@@ -167,7 +170,7 @@ class EvuShortProducerHarness(reduction: Boolean, blockAmax: Boolean = false)(im
   op.vl := 16.U
   op.eidx_mask := ~0.U(64.W)
   op.wmask := ~0.U(64.W)
-  op.pipe_depth := (if (reduction) 3.U else 1.U)
+  op.pipe_depth := (writeLatency - 1).U
   op.vat := 1.U
   op.wvd_eg := 8.U
   op.tail := true.B
@@ -234,16 +237,17 @@ class EvuShortForwardingSpec extends AnyFlatSpec with ChiselScalatestTester {
       io.needed.poke(0.U)
       def fp(n: Int): BigInt = BigInt(java.lang.Float.floatToRawIntBits(n.toFloat).toLong & 0xffffffffL)
       val quarters = Seq(3, 1)
-      for (t <- 0 until 12) {
+      val firstWrite = 3 + dut.writeLatency
+      for (t <- 0 to firstWrite + 4) {
         val beat = t % 4
         io.issue.poke((t < 8).B)
         io.quarter.get.poke(quarters((t / 4) % 2).U)
         io.beat.get.poke(beat.U)
         io.source.poke((fp(-(t + 1)) << (32 * beat)).U)
-        val writing = t == 7 || t == 11 // four stages after each tail
+        val writing = t == firstWrite || t == firstWrite + 4
         io.write.valid.expect(writing.B)
         if (writing) {
-          val row = (t - 7) / 4
+          val row = (t - firstWrite) / 4
           val shift = 128 * quarters(row)
           val words = (0 until 4).map(i => fp(4 * row + i + 1) << (32 * i)).sum
           io.write.bits.eg.expect(8.U)
@@ -320,7 +324,8 @@ class EvuShortForwardingSpec extends AnyFlatSpec with ChiselScalatestTester {
         dut.io.issue.poke(true.B)
         dut.clock.step()
         dut.io.issue.poke(false.B)
-        for (_ <- 0 until (if (reduction) 3 else 1)) {
+        assert(dut.writeLatency == (if (reduction) 5 else 3))
+        for (_ <- 1 until dut.writeLatency) {
           dut.io.write.valid.expect(false.B)
           dut.clock.step()
         }
@@ -445,8 +450,8 @@ class EvuShortForwardingSpec extends AnyFlatSpec with ChiselScalatestTester {
   }
 
   for ((factory, function, f3, length, immediate, needed, operand) <- Seq(
-    (FPXX8Factory, 0x3b, 0, 16, 0, bytes(16), 1),
-    (FPMXFPFactory, 0x3d, 0, 16, 4, bytes(1), 0),
+    (FPLowpConvertFactory(matrixOperandFormats = false), 0x3b, 0, 16, 0, bytes(16), 1),
+    (FPLowpConvertFactory(matrixOperandFormats = false), 0x3d, 0, 16, 4, bytes(1), 0),
     (PermuteUnitFactory, OPIFunct6.slideup.litValue.toInt, 3, 16, 14, bytes(8), 1),
     (PermuteUnitFactory, OPIFunct6.slideup.litValue.toInt, 3, 16, 15, bytes(4), 1),
     (PermuteUnitFactory, OPIFunct6.rgather.litValue.toInt, 3, 16, 0, bytes(4), 1),

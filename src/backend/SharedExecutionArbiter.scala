@@ -8,7 +8,7 @@ import xiangshan.evu.common._
 
 /** Logical sequencers share a FU result channel, including mixed latencies. */
 class SharedExecutionArbiter(contexts: Int, maxDepth: Int, nFUs: Int,
-    prioritizeCritical: Boolean = false, directSumLoad: Boolean = false)(implicit p: Parameters)
+    prioritizeCritical: Boolean = false)(implicit p: Parameters)
     extends CoreModule {
   require(contexts > 0 && maxDepth > 0)
   private val depthBits = log2Ceil(maxDepth) max 1
@@ -20,62 +20,64 @@ class SharedExecutionArbiter(contexts: Int, maxDepth: Int, nFUs: Int,
     val priorityIssue = Output(Bool())
   })
   val occupied = RegInit(0.U(maxDepth.W))
-  val directLoadFire = Option.when(directSumLoad)(IO(Input(Bool())))
-  val allocation = Mux(io.out.fire && !io.out.bits.iterative && !directLoadFire.getOrElse(false.B),
-    UIntToOH(io.out.bits.pipe_depth, maxDepth), 0.U(maxDepth.W))
-  occupied := (occupied | allocation) >> 1
   for (i <- 0 until contexts) {
     val depth = io.in(i).bits.pipe_depth
     io.available(i) := io.in(i).bits.iterative ||
       (depth < maxDepth.U && !occupied(depth(depthBits - 1, 0)))
   }
   val eligible = io.in.zip(io.available).map { case (in, available) => in.valid && available }
-  val indexBits = log2Ceil(contexts) max 1
-  val selected = Wire(UInt(indexBits.W))
+  val candidates = VecInit(eligible).asUInt
+  io.out.valid := candidates.orR
+  val selectedOH = Wire(UInt(contexts.W))
   val priorityIssue = WireInit(false.B)
-  if (prioritizeCritical && contexts > 1) {
-    val critical = io.in.map { in =>
+  if (contexts == 1) {
+    selectedOH := candidates
+  } else {
+    val critical = if (prioritizeCritical) io.in.map { in =>
       val op = in.bits
       val e0 = !op.acc && op.head && op.tail && op.eidx === 0.U && op.vd_eew === 2.U &&
         op.eidx_mask === 15.U && !op.use_wmask
       op.isOpf && ((op.acc && (op.acc_direct || op.acc_merge || op.acc_fold)) || e0)
-    }
-    // Separate index arbiters preserve fairness within each class without
-    // duplicating the wide operand/data multiplexer.
-    val urgent = Module(new RRArbiter(UInt(indexBits.W), contexts))
-    val regular = Module(new RRArbiter(UInt(indexBits.W), contexts))
-    for (i <- 0 until contexts) {
-      urgent.io.in(i).valid := eligible(i) && critical(i)
-      regular.io.in(i).valid := eligible(i) && !critical(i)
-      urgent.io.in(i).bits := i.U
-      regular.io.in(i).bits := i.U
-    }
+    } else Seq.fill(contexts)(false.B)
+    val criticalMask = VecInit(critical).asUInt
+    val urgent = candidates & criticalMask
+    val regular = candidates & ~criticalMask
     val streak = RegInit(0.U(2.W))
-    val chooseUrgent = urgent.io.out.valid && (!regular.io.out.valid || streak < 3.U)
-    io.out.valid := Mux(chooseUrgent, urgent.io.out.valid, regular.io.out.valid)
-    selected := Mux(chooseUrgent, urgent.io.out.bits, regular.io.out.bits)
-    urgent.io.out.ready := io.out.ready && chooseUrgent
-    regular.io.out.ready := io.out.ready && !chooseUrgent
-    when(!regular.io.out.valid) { streak := 0.U }
+    val chooseUrgent = urgent.orR && (!regular.orR || streak < 3.U)
+    // Precompute pairwise priority without the late valid/credit inputs. A
+    // different class wins by streak; within a class use its own RR pointer.
+    // If the preferred class is empty no blocker can come from it.
+    val lastUrgent = Reg(UInt(log2Ceil(contexts).W))
+    val lastRegular = Reg(UInt(log2Ceil(contexts).W))
+    def before(last: UInt, j: Int, i: Int): Bool =
+      if (j < i) last < j.U || last >= i.U else last < j.U && last >= i.U
+    selectedOH := VecInit.tabulate(contexts) { i =>
+      val blocked = (0 until contexts).filter(_ != i).map { j =>
+        val earlier = Mux(critical(i) === critical(j),
+          Mux(critical(i), before(lastUrgent, j, i), before(lastRegular, j, i)),
+          critical(j) === (streak < 3.U))
+        earlier && candidates(j)
+      }
+      candidates(i) && !blocked.reduce(_ || _)
+    }.asUInt
+    when(io.out.fire && chooseUrgent) { lastUrgent := OHToUInt(selectedOH) }
+    when(io.out.fire && !chooseUrgent) { lastRegular := OHToUInt(selectedOH) }
+    when(!regular.orR) { streak := 0.U }
     when(io.out.fire) {
-      streak := Mux(chooseUrgent && regular.io.out.valid, streak + 1.U, 0.U)
+      streak := Mux(chooseUrgent && regular.orR, streak + 1.U, 0.U)
     }
     priorityIssue := io.out.fire && chooseUrgent
-  } else {
-    val arb = Module(new RRArbiter(UInt(indexBits.W), contexts))
-    for (i <- 0 until contexts) {
-      arb.io.in(i).valid := eligible(i)
-      arb.io.in(i).bits := i.U
-    }
-    io.out.valid := arb.io.out.valid
-    selected := arb.io.out.bits
-    arb.io.out.ready := io.out.ready
   }
-  val selectedOH = UIntToOH(selected, contexts)
-  io.out.bits := Mux1H(selectedOH, io.in.map(_.bits))
+  io.out.bits := (if (contexts == 1) io.in.head.bits else Mux1H(selectedOH, io.in.map(_.bits)))
   for (i <- 0 until contexts) {
-    io.in(i).ready := io.out.ready && io.out.valid && selectedOH(i)
+    io.in(i).ready := io.out.ready && selectedOH(i)
   }
+  // Decode depth before arbitration; only an accepted pipelined operation
+  // reserves a slot. The wide operand mux is not in the calendar feedback.
+  val allocation = io.in.map { in =>
+    Mux(in.fire && !in.bits.iterative, UIntToOH(in.bits.pipe_depth, maxDepth), 0.U(maxDepth.W))
+  }.reduce(_ | _)
+  occupied := (occupied | allocation) >> 1
   io.contended := io.out.fire && PopCount(VecInit(eligible)) > 1.U
   io.priorityIssue := priorityIssue
   when(io.out.fire && !io.out.bits.iterative) {

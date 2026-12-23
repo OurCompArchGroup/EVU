@@ -7,7 +7,7 @@ import xiangshan.evu.EvuNative
 import yunsuan.vector.lowparith.{BlockDotFormat, MatrixBlockDot}
 
 case object FPMatrixBlockDotFactory extends FunctionalUnitFactory {
-  def insns = EvuNative.instructions(Set(0))
+  def insns = Seq(EvuNative.dotInstruction)
   def generate(implicit p: Parameters) = new FPMatrixBlockDot
 }
 
@@ -18,7 +18,7 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   require(dLen == 512 && vParams.matrixOperandFormats)
   private val dot = Module(new MatrixBlockDot(8))
   private val issue = io.iss.op
-  private val mode = issue.scalar(15, 8)
+  private val mode = EvuNative.mode(issue.scalar)
   private val metadata = issue.rvd_data.asTypeOf(Vec(dLen / 32, UInt(32.W)))
   dot.io.flush := reset.asBool
   dot.io.cmd.valid := io.iss.valid
@@ -33,7 +33,7 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   private def chunk(data: UInt): UInt = {
     val bytes = data(255, 0).asTypeOf(Vec(4, UInt(64.W)))
     val nibbles = data(127, 0).asTypeOf(Vec(4, UInt(32.W)))
-    Mux(op.scalar(15, 8) === 24.U, nibbles(beat), bytes(beat))
+    Mux(EvuNative.mode(op.scalar) === 24.U, nibbles(beat), bytes(beat))
   }
   dot.io.in.valid := valid
   dot.io.in.bits.a := chunk(op.rvs2_data)

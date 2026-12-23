@@ -18,13 +18,13 @@ case object FPCmpFactory extends FunctionalUnitFactory {
     MFGT.VF, MFGE.VF,
     FREDMIN.VV, FREDMAX.VV
   ).map(_.restrictSEW(1, 2)).flatten.map(_.pipelined(2)) :+
-    xiangshan.evu.EvuBlock.instruction(false).pipelined(4)
+    xiangshan.evu.EvuBlock.instruction(false).pipelined(VectorFastPaths.minMaxLatency(512))
   def generate(implicit p: Parameters) = new FPCompPipe()(p)
 }
 
 class FPCompPipe(implicit p: Parameters)
     extends PipelinedFunctionalUnit(if (p(VectorParamsKey).fp32MinMaxTree)
-      VectorFastPaths.minMaxTreeDepth(p(VectorParamsKey).dLen) +
+      VectorFastPaths.minMaxLatency(p(VectorParamsKey).dLen) +
         (if (p(VectorParamsKey).singleGroupMinMax) 1 else 0) else 2)(p) with HasFPUParameters {
   val supported_insns = FPCmpFactory.insns
 
@@ -37,7 +37,6 @@ class FPCompPipe(implicit p: Parameters)
   val ctrl_sgnjn = io.pipe(0).bits.funct6(0)
   val ctrl_sgnjx = io.pipe(0).bits.funct6(1)
   val rvs1_eew = io.pipe(0).bits.rvs1_eew
-  val rvs2_eew = io.pipe(0).bits.rvs2_eew
   val rvd_eew  = io.pipe(0).bits.rvd_eew
   val rvs2_data = io.pipe(0).bits.rvs2_data
   val rvs1_data = io.pipe(0).bits.rvs1_data
@@ -51,66 +50,40 @@ class FPCompPipe(implicit p: Parameters)
   for (eew <- 1 to 2) {
     val fType = fTypes(eew-1)
     val num_chunks = dLen / fType.ieeeWidth
-    val compare_modules = Seq.fill(num_chunks)(Module(new hardfloat.CompareRecFN(fType.exp, fType.sig)))
-
-    val zip_compares = rvs2_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W))).zip(rvs1_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W)))).zip(compare_modules)
-
-    val gen_compares = zip_compares.map { case((rvs2, rvs1), comp) =>
-      val rvs2_rec = fType.recode(rvs2)
-      val rvs1_rec = fType.recode(rvs1)
-      val rvs2_nan = fType.isNaN(rvs2_rec)
-      val rvs1_nan = fType.isNaN(rvs1_rec)
-
-      comp.io.signaling := true.B
-      comp.io.a := rvs2_rec
-      comp.io.b := rvs1_rec
-      (comp.io, rvs2, rvs2_nan, rvs1, rvs1_nan)
+    val sign = fType.ieeeWidth - 1
+    val frac = fType.sig - 1
+    def isNaN(x: UInt): Bool = x(sign - 1, frac).andR && x(frac - 1, 0).orR
+    val left = rvs2_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W)))
+    val right = rvs1_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W)))
+    val reduce32 = (eew == 2).B && io.pipe(0).bits.acc
+    val lanes = left.zip(right).zipWithIndex.map { case ((a, b), lane) =>
+      // IEEE magnitudes are monotone even for subnormals. No normalization
+      // or recoding is needed; negative operands reverse the order.
+      val ma = a(sign - 1, 0)
+      val mb = b(sign - 1, 0)
+      val aNaN = isNaN(a)
+      val bNaN = isNaN(b)
+      val unordered = aNaN || bNaN
+      val bothZero = !(ma | mb).orR
+      val equal = (a === b) || bothZero
+      val magnitudeLess = ma < mb
+      val less = Mux(a(sign) =/= b(sign), a(sign), a(sign) ^ magnitudeLess)
+      // Ordinary ties select VS1. Reduction orders -0 before +0.
+      val takeA = (less === ctrl.bool(FPCompMin)) && (!bothZero || reduce32)
+      val minmax = Mux1H(Seq(
+        (!aNaN && (bNaN || takeA)) -> a,
+        (!bNaN && (aNaN || !takeA)) -> b,
+        (aNaN && bNaN) -> fType.ieeeQNaN))
+      val comparison = Mux(ctrl.bool(FPMNE), unordered || !equal,
+        !unordered && Mux(equal, ctrl.bool(FPMEQ), Mux(less, ctrl.bool(FPMLT), ctrl.bool(FPMGT))))
+      // Match the signaling comparator; FP32 reduction raises NV only for sNaN.
+      val signaling = (aNaN && !a(frac - 1)) || (bNaN && !b(frac - 1))
+      val invalid = io.pipe(0).bits.wmask(lane << eew) && Mux(reduce32, signaling, unordered)
+      (minmax, comparison, invalid)
     }
-
-    val minmax = gen_compares.map{ case(comp, rvs2, rvs2_nan, rvs1, rvs1_nan) =>
-      val minmax_out = Wire(UInt(fType.ieeeWidth.W))
-      when(rvs2_nan && rvs1_nan) {
-        minmax_out := fType.ieeeQNaN
-      } .elsewhen (rvs2_nan) {
-        minmax_out := rvs1
-      } .elsewhen (rvs1_nan) {
-        minmax_out := rvs2
-      } .otherwise {
-        minmax_out := Mux((!ctrl.bool(FPCompMin) && comp.gt) || (ctrl.bool(FPCompMin) && comp.lt), rvs2, rvs1)
-      }
-      if (eew == 2) {
-        val bothZero = !rvs2(30, 0).orR && !rvs1(30, 0).orR
-        val zeroSign = Mux(ctrl.bool(FPCompMin), rvs2(31) || rvs1(31), rvs2(31) && rvs1(31))
-        Mux(io.pipe(0).bits.acc && bothZero, Cat(zeroSign, 0.U(31.W)), minmax_out)
-      } else minmax_out
-    }
-    minmax_results(eew - 1) := minmax.asUInt
-
-    val comparisons = gen_compares.map{ case(comp, rvs2, rvs2_nan, rvs1, rvs1_nan) =>
-      val comparison_out = Wire(UInt(1.W))
-      when (ctrl.bool(FPMNE)) {
-        when (rvs2_nan || rvs1_nan) {
-          comparison_out := 1.U
-        } .otherwise {
-          comparison_out := !comp.eq
-        }
-      } .elsewhen (rvs2_nan || rvs1_nan) {
-        comparison_out := 0.U
-      } .otherwise {
-        comparison_out := (comp.eq && ctrl.bool(FPMEQ)) || (comp.lt && ctrl.bool(FPMLT)) || (comp.gt && ctrl.bool(FPMGT))
-      }
-      comparison_out
-    }
-    comp_results_eew(eew) := comparisons.asUInt
-
-    exceptions(eew - 1) := gen_compares.zipWithIndex.map {
-      case ((comp, rvs2, rvs2_nan, rvs1, rvs1_nan), lane) =>
-        val flags = if (eew == 2) {
-          val invalid = (rvs2_nan && !rvs2(22)) || (rvs1_nan && !rvs1(22))
-          Mux(io.pipe(0).bits.acc, Cat(invalid, 0.U(4.W)), comp.exceptionFlags)
-        } else comp.exceptionFlags
-        Mux(io.pipe(0).bits.wmask(lane << eew), flags, 0.U(5.W))
-    }.reduce(_ | _)
+    minmax_results(eew - 1) := VecInit(lanes.map(_._1)).asUInt
+    comp_results_eew(eew) := VecInit(lanes.map(_._2)).asUInt
+    exceptions(eew - 1) := Cat(lanes.map(_._3).reduce(_ || _), 0.U(4.W))
   }
 
 
@@ -167,13 +140,14 @@ class FPCompPipe(implicit p: Parameters)
   io.scalar_write.bits := DontCare
 
   if (vParams.fp32MinMaxTree) {
-    val treeDepth = VectorFastPaths.minMaxTreeDepth(dLen)
+    val treeLatency = VectorFastPaths.minMaxLatency(dLen)
     val tree = Module(new FPMinMaxTree(dLen))
-    val block = xiangshan.evu.EvuBlock.amax(io.iss.op.funct3, io.iss.op.funct6)
-    tree.io.valid := io.iss.valid && (io.iss.op.acc_tree || io.iss.op.acc_direct || block)
-    tree.io.source := Mux(block, io.iss.op.rvs2_data & Fill(dLen / 32, "h7fffffff".U(32.W)), io.iss.op.rvs2_data)
-    tree.io.minimum := io.iss.op.opff6 === OPFFunct6.fredmin
-    val treeOutput = io.pipe(treeDepth - 1)
+    val input = io.pipe(0)
+    val block = xiangshan.evu.EvuBlock.amax(input.bits.funct3, input.bits.funct6)
+    tree.io.valid := input.valid && (input.bits.acc_tree || input.bits.acc_direct || block)
+    tree.io.source := Mux(block, rvs2_data & Fill(dLen / 32, "h7fffffff".U(32.W)), rvs2_data)
+    tree.io.minimum := input.bits.opff6 === OPFFunct6.fredmin
+    val treeOutput = io.pipe(treeLatency - 1)
     if (dLen == 512) {
       val op = treeOutput.bits
       val collecting = treeOutput.valid && xiangshan.evu.EvuBlock.amax(op.funct3, op.funct6)
@@ -206,7 +180,7 @@ class FPCompPipe(implicit p: Parameters)
         treeOutput.bits.opff6 === OPFFunct6.fredmin)
       val directResult = RegEnable(seedResult, directValid)
       val directFlags = RegEnable(tree.io.flags | Cat(seedInvalid, 0.U(4.W)), directValid)
-      val directOutput = io.pipe(treeDepth)
+      val directOutput = io.pipe(treeLatency)
       when(directOutput.valid && directOutput.bits.acc_direct) {
         io.write.valid := true.B
         io.write.bits.eg := directOutput.bits.wvd_eg

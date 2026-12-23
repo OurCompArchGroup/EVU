@@ -71,7 +71,6 @@ class ShiftUnit extends Module {
     rotator.io.sign := false.B
     shifter.io.rm := io.rm
     rotator.io.rm := false.B
-    //shifter.io.rot := io.rot
     sews.foreach { sew =>
       shift_out(sew)(i) := shifter.io.out | Mux(io.rot, rotator.io.out, 0.U)
       round_out(sew)(i) := shifter.io.round
@@ -81,7 +80,7 @@ class ShiftUnit extends Module {
   io.round := Mux1H(UIntToOH(io.in_eew, 3), round_out.map(_.asUInt))
 }
 
-class ShiftArray(dLenB: Int) extends Module {
+class ShiftArray(dLenB: Int, evuOnly: Boolean = false) extends Module {
   val dLen = dLenB * 8
   val io = IO(new Bundle {
     val in_eew    = Input(UInt(2.W))
@@ -101,7 +100,6 @@ class ShiftArray(dLenB: Int) extends Module {
   val shifted = Reg(Vec(dLenB, UInt(8.W)))
   val rounding_incrs = Reg(Vec(dLenB, Bool()))
   val in_eew_pipe = RegNext(io.in_eew)
-  val signed_pipe = RegNext(io.signed)
   val scaling_pipe = RegNext(io.scaling)
   val narrowing_pipe = RegNext(io.narrowing)
 
@@ -120,60 +118,92 @@ class ShiftArray(dLenB: Int) extends Module {
     }
   }
 
-  val scaling_array = Module(new AdderArray(dLenB))
-  scaling_array.io.in1    := shifted
-  scaling_array.io.in2.foreach(_ := 0.U)
-  scaling_array.io.incr   := Mux(scaling_pipe, rounding_incrs, VecInit.fill(dLenB)(false.B))
-  scaling_array.io.signed := DontCare
-  scaling_array.io.eew    := in_eew_pipe
-  scaling_array.io.avg    := false.B
-  scaling_array.io.rm     := DontCare
-  scaling_array.io.sub    := false.B
-  scaling_array.io.cmask  := false.B
-  scaling_array.io.mask_carry := DontCare
+  // EVU has only signed NCLIP.VI and logical NSRL.VI for narrowing.
+  // Compare the unrounded high half while incrementing the low half. At
+  // the two signed limits the carry into the destination sign bit takes
+  // max to max+1 (clip), or min-1 to min (no clip). -1 to 0 also fits.
+  private def narrow(width: Int): (UInt, UInt) = {
+    val inputBytes = 2 * width / 8
+    val values = shifted.asUInt.asTypeOf(Vec(dLenB / inputBytes, UInt((2 * width).W)))
+    val (data, sat) = values.zipWithIndex.map { case (value, i) =>
+      val hi = value(2 * width - 1, width)
+      val lo = value(width - 1, 0)
+      val inc = rounding_incrs(i * inputBytes)
+      val reachesSign = lo(width - 1) || (lo(width - 2, 0).andR && inc)
+      val negative = hi(width - 1)
+      val overflow = Mux(negative, !hi.andR || !reachesSign, hi.orR || reachesSign)
+      val limit = Cat(negative, Fill(width - 1, !negative))
+      val clipped = Mux(overflow, limit, lo + inc)
+      (Mux(scaling_pipe, clipped, lo), Fill(width / 8, scaling_pipe && overflow))
+    }.unzip
+    (Cat(data.reverse), Cat(sat.reverse))
+  }
 
-  val narrow_out_elems: Seq[Seq[UInt]] = Seq.tabulate(2)({eew =>
-    scaling_array.io.out.grouped(2 << eew).map(e => VecInit(e.take(1 << eew)).asUInt).toSeq
-  })
-  val narrow_out_his: Seq[Seq[UInt]] = Seq.tabulate(2)({eew =>
-    scaling_array.io.out.grouped(2 << eew).map(e => VecInit(e.drop(1 << eew)).asUInt).toSeq
-  })
-  val narrow_out_carries = Seq.tabulate(2)({eew =>
-    scaling_array.io.carry.grouped(2 << eew).map(_.last).toSeq
-  })
+  if (evuOnly) {
+    val (bytes, sat8) = narrow(8)
+    val (halves, sat16) = narrow(16)
+    val result = Fill(2, Mux(in_eew_pipe === 2.U, halves, bytes))
+    io.out := Mux(narrowing_pipe, result.asTypeOf(shifted), shifted)
+    io.set_vxsat := Mux(narrowing_pipe, Fill(2, Mux(in_eew_pipe === 2.U, sat16, sat8)), 0.U)
+  } else genericResult()
 
-  val narrow_unsigned_mask = VecInit.tabulate(2)({ eew =>
-    FillInterleaved(1 << eew, VecInit.tabulate(dLenB >> (eew + 1))(i =>
-      Cat(narrow_out_carries(eew)(i), narrow_out_his(eew)(i)) =/= 0.U
-    ).asUInt)
-  })(in_eew_pipe - 1.U)
-  val narrow_unsigned_clip = (~(0.U((dLen >> 1).W))).asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
+  private def genericResult(): Unit = {
+    val signed_pipe = RegNext(io.signed)
+    val scaling_array = Module(new AdderArray(dLenB))
+    scaling_array.io.in1    := shifted
+    scaling_array.io.in2.foreach(_ := 0.U)
+    scaling_array.io.incr   := Mux(scaling_pipe, rounding_incrs, VecInit.fill(dLenB)(false.B))
+    scaling_array.io.signed := DontCare
+    scaling_array.io.eew    := in_eew_pipe
+    scaling_array.io.avg    := false.B
+    scaling_array.io.rm     := DontCare
+    scaling_array.io.sub    := false.B
+    scaling_array.io.cmask  := false.B
+    scaling_array.io.mask_carry := DontCare
 
-  val (narrow_signed_masks, narrow_signed_clips): (Seq[UInt], Seq[UInt]) = Seq.tabulate(2)({ eew =>
-    val signs = narrow_out_his(eew).map(_((8 << eew)-1))
-    val his   = narrow_out_his(eew).zip(narrow_out_elems(eew)).map({ case (h,e) => Cat(h((8 << eew)-2,0), e((8<<eew)-1)) })
-    val clip_lo   = signs.zip(his).map({ case (s,h) =>  s && h =/= ~0.U((8 << eew).W) })
-    val clip_hi   = signs.zip(his).map({ case (s,h) => !s && h =/=  0.U((8 << eew).W) })
-    val clip_neg  = Cat(1.U, 0.U(((8 << eew)-1).W))
-    val clip_pos  = ~clip_neg
-    val clip_value = VecInit(signs.map(s => Mux(s, clip_neg, clip_pos))).asUInt
-    val clip = clip_lo.zip(clip_hi).map(t => t._1 || t._2)
-    (FillInterleaved((1 << eew), clip), clip_value)
-  }).unzip
-  val narrow_signed_mask = VecInit(narrow_signed_masks)(in_eew_pipe - 1.U)
-  val narrow_signed_clip = VecInit(narrow_signed_clips)(in_eew_pipe - 1.U).asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
+    val narrow_out_elems: Seq[Seq[UInt]] = Seq.tabulate(2)({eew =>
+      scaling_array.io.out.grouped(2 << eew).map(e => VecInit(e.take(1 << eew)).asUInt).toSeq
+    })
+    val narrow_out_his: Seq[Seq[UInt]] = Seq.tabulate(2)({eew =>
+      scaling_array.io.out.grouped(2 << eew).map(e => VecInit(e.drop(1 << eew)).asUInt).toSeq
+    })
+    val narrow_out_carries = Seq.tabulate(2)({eew =>
+      scaling_array.io.carry.grouped(2 << eew).map(_.last).toSeq
+    })
 
-  val narrow_mask = Mux(signed_pipe, narrow_signed_mask, narrow_unsigned_mask)
-  val narrow_clip = Mux(signed_pipe, narrow_signed_clip, narrow_unsigned_clip)
+    val narrow_unsigned_mask = VecInit.tabulate(2)({ eew =>
+      FillInterleaved(1 << eew, VecInit.tabulate(dLenB >> (eew + 1))(i =>
+        Cat(narrow_out_carries(eew)(i), narrow_out_his(eew)(i)) =/= 0.U
+      ).asUInt)
+    })(in_eew_pipe - 1.U)
+    val narrow_unsigned_clip = (~(0.U((dLen >> 1).W))).asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
 
-  val narrow_out_clipped = VecInit(narrow_out_elems.map(e => VecInit(e).asUInt))(in_eew_pipe - 1.U)
-    .asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
-    .zip(narrow_mask.asBools)
-    .zip(narrow_clip).map ({ case ((o,s),c) => Mux(s && scaling_pipe, c, o) })
-  val narrow_out = Fill(2, narrow_out_clipped.asUInt).asTypeOf(Vec(dLenB, UInt(8.W)))
+    val (narrow_signed_masks, narrow_signed_clips): (Seq[UInt], Seq[UInt]) = Seq.tabulate(2)({ eew =>
+      val signs = narrow_out_his(eew).map(_((8 << eew)-1))
+      val his   = narrow_out_his(eew).zip(narrow_out_elems(eew)).map({ case (h,e) => Cat(h((8 << eew)-2,0), e((8<<eew)-1)) })
+      val clip_lo   = signs.zip(his).map({ case (s,h) =>  s && h =/= ~0.U((8 << eew).W) })
+      val clip_hi   = signs.zip(his).map({ case (s,h) => !s && h =/=  0.U((8 << eew).W) })
+      val clip_neg  = Cat(1.U, 0.U(((8 << eew)-1).W))
+      val clip_pos  = ~clip_neg
+      val clip_value = VecInit(signs.map(s => Mux(s, clip_neg, clip_pos))).asUInt
+      val clip = clip_lo.zip(clip_hi).map(t => t._1 || t._2)
+      (FillInterleaved((1 << eew), clip), clip_value)
+    }).unzip
+    val narrow_signed_mask = VecInit(narrow_signed_masks)(in_eew_pipe - 1.U)
+    val narrow_signed_clip = VecInit(narrow_signed_clips)(in_eew_pipe - 1.U).asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
 
-  io.out := Mux(narrowing_pipe, narrow_out, scaling_array.io.out)
-  io.set_vxsat := Mux(narrowing_pipe && scaling_pipe, Fill(2, narrow_mask), 0.U)
+    val narrow_mask = Mux(signed_pipe, narrow_signed_mask, narrow_unsigned_mask)
+    val narrow_clip = Mux(signed_pipe, narrow_signed_clip, narrow_unsigned_clip)
+
+    val narrow_out_clipped = VecInit(narrow_out_elems.map(e => VecInit(e).asUInt))(in_eew_pipe - 1.U)
+      .asTypeOf(Vec(dLenB >> 1, UInt(8.W)))
+      .zip(narrow_mask.asBools)
+      .zip(narrow_clip).map ({ case ((o,s),c) => Mux(s && scaling_pipe, c, o) })
+    val narrow_out = Fill(2, narrow_out_clipped.asUInt).asTypeOf(Vec(dLenB, UInt(8.W)))
+
+    io.out := Mux(narrowing_pipe, narrow_out, scaling_array.io.out)
+    io.set_vxsat := Mux(narrowing_pipe && scaling_pipe, Fill(2, narrow_mask), 0.U)
+  }
 }
 
 case object ShiftPipeFactory extends FunctionalUnitFactory {
@@ -193,8 +223,14 @@ case object ShiftPipeFactory extends FunctionalUnitFactory {
   def generate(implicit p: Parameters) = new ShiftPipe()(p)
 }
 
-class ShiftPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
-  val supported_insns = ShiftPipeFactory.insns
+case object EvuShiftPipeFactory extends FunctionalUnitFactory {
+  def insns = (Seq(SLL.VV, SRL.VV, SRA.VV).flatMap(_.restrictSEW(0, 1, 2)) ++
+    Seq(NSRL.VI, NCLIP.VI).flatMap(_.restrictSEW(0, 1))).map(_.pipelined(2))
+  def generate(implicit p: Parameters) = new ShiftPipe(evuOnly = true)(p)
+}
+
+class ShiftPipe(evuOnly: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
+  val supported_insns = if (evuOnly) EvuShiftPipeFactory.insns else ShiftPipeFactory.insns
 
   val rvs1_eew = io.pipe(0).bits.rvs1_eew
   val rvs2_eew = io.pipe(0).bits.rvs2_eew
@@ -207,26 +243,41 @@ class ShiftPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
 
   io.stall := false.B
 
-  val shift_narrowing = vd_eew < rvs2_eew
-  val shift_widening = vd_eew > rvs2_eew
-
-  val rvs1_bytes = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(dLenB, UInt(8.W)))
-  val rvs2_bytes = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W)))
-  val narrow_vs1 = narrow2_expand(rvs1_bytes, rvs1_eew,
-    (io.pipe(0).bits.eidx >> (dLenOffBits.U - Mux(shift_narrowing, rvs2_eew, vd_eew)))(0), false.B)
-  val narrow_vs2 = narrow2_expand(rvs2_bytes, rvs2_eew,
-    (io.pipe(0).bits.eidx >> (dLenOffBits.U - vd_eew))(0), false.B)
-
-  val shift_arr = Module(new ShiftArray(dLenB))
-  shift_arr.io.in_eew    := Mux(shift_widening, vd_eew, rvs2_eew)
-  shift_arr.io.in        := Mux(shift_widening, narrow_vs2, rvs2_bytes).asUInt
-  shift_arr.io.shamt     := Mux(shift_narrowing || shift_widening, narrow_vs1, rvs1_bytes).asUInt
-  shift_arr.io.rot       := io.pipe(0).bits.opif6.isOneOf(OPIFunct6.rol, OPIFunct6.ror)
+  val shift_arr = Module(new ShiftArray(dLenB, evuOnly))
+  if (evuOnly) {
+    // EVU supports equal-width VV and narrowing NSRL.VI / NCLIP.VI only.
+    // Each shifter consumes the low 3/4/5 bits of its element. Replicate
+    // the immediate per byte so neither the width nor eidx selects a half.
+    val op = io.pipe(0).bits
+    val narrowImm = op.funct3 === VectorConsts.OPIVI
+    shift_arr.io.in_eew := rvs2_eew
+    shift_arr.io.in := op.rvs2_data
+    shift_arr.io.shamt := Mux(narrowImm, Fill(dLenB, op.rs1.pad(8)), op.rvs1_data)
+    shift_arr.io.narrowing := narrowImm
+    when(io.pipe(0).valid) {
+      assert(rvs2_eew === vd_eew +& narrowImm)
+      assert(!ctrl.bool(ScalingShift) || (narrowImm && op.funct6(0)))
+      when(narrowImm) { assert(op.rvs1_data(4, 0) === op.rs1) }
+    }
+  } else {
+    val shift_narrowing = vd_eew < rvs2_eew
+    val shift_widening = vd_eew > rvs2_eew
+    val rvs1_bytes = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(dLenB, UInt(8.W)))
+    val rvs2_bytes = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W)))
+    val narrow_vs1 = narrow2_expand(rvs1_bytes, rvs1_eew,
+      (io.pipe(0).bits.eidx >> (dLenOffBits.U - Mux(shift_narrowing, rvs2_eew, vd_eew)))(0), false.B)
+    val narrow_vs2 = narrow2_expand(rvs2_bytes, rvs2_eew,
+      (io.pipe(0).bits.eidx >> (dLenOffBits.U - vd_eew))(0), false.B)
+    shift_arr.io.in_eew := Mux(shift_widening, vd_eew, rvs2_eew)
+    shift_arr.io.in := Mux(shift_widening, narrow_vs2, rvs2_bytes).asUInt
+    shift_arr.io.shamt := Mux(shift_narrowing || shift_widening, narrow_vs1, rvs1_bytes).asUInt
+    shift_arr.io.narrowing := shift_narrowing
+  }
+  shift_arr.io.rot       := !evuOnly.B && io.pipe(0).bits.opif6.isOneOf(OPIFunct6.rol, OPIFunct6.ror)
   shift_arr.io.shl       := ctrl.bool(ShiftsLeft)
   shift_arr.io.signed    := io.pipe(0).bits.funct6(0)
   shift_arr.io.rm        := io.pipe(0).bits.vxrm
   shift_arr.io.scaling   := ctrl.bool(ScalingShift)
-  shift_arr.io.narrowing := shift_narrowing
 
   io.write.valid     := io.pipe(depth-1).valid
   io.write.bits.eg   := io.pipe(depth-1).bits.wvd_eg

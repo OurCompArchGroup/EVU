@@ -12,14 +12,6 @@ import xiangshan.evu.common._
 import xiangshan.evu.insns._
 
 
-class GatherOp(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
-  val sels = Vec(dLenB, UInt(log2Ceil(dLenB).W))
-  val mask = UInt(dLenB.W)
-  val zero = UInt(dLenB.W)
-  val incr_dst = Bool()
-  val src_eg = UInt(log2Ceil(egsTotal).W)
-}
-
 class GatherToExecuteIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val slide_req = Flipped(Decoupled(new CompactorReq(dLenB)))
   val slide_data = Output(UInt(dLen.W))
@@ -34,7 +26,7 @@ class GatherUnit(implicit p: Parameters) extends CoreModule()(p) with HasVectorP
   })
 
   val q = Module(new DCEQueue(new SpecialMicroOpWithData, 2))
-  val slide_buffer = Module(new Compactor(dLenB, dLenB, UInt(8.W), false))
+  val slide_buffer = Module(new Compactor(dLenB, dLenB, UInt(8.W)))
   val eidx_buffer = Module(new Queue(UInt(64.W), 2))
 
   io.vps.ready := q.io.enq.ready

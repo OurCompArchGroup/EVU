@@ -28,6 +28,7 @@ class EvuWriteCompletionSpec extends AnyFlatSpec with ChiselScalatestTester {
         dut.io.pipe_write_reqs(0).bank_sel.poke(0.U)
         dut.io.pipe_write_reqs(0).pipe_depth.poke(0.U)
         dut.io.pipe_write_reqs(0).oldest.poke(false.B)
+        dut.io.pipe_write_reqs(0).retry.poke(false.B)
         dut.io.pipe_writes(0).valid.poke(false.B)
         dut.io.ll_writes(0).valid.poke(true.B)
         dut.io.ll_writes(0).bits.eg.poke(0.U)

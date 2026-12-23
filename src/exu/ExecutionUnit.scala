@@ -8,19 +8,28 @@ import freechips.rocketchip.util._
 import freechips.rocketchip.tile._
 import xiangshan.evu.common._
 
-class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
+class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryIntWiden: Boolean = false)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   override def desiredName = s"ExecutionUnit$desc"
   val descName: String = desc
 
-  val fus = genFUs.map(gen => Module(gen.generate(p)))
+  val fus = genFUs.map {
+    case IntegerPipeFactory if primaryIntWiden => Module(new IntegerPipe(primaryWiden = true))
+    case gen => Module(gen.generate(p))
+  }
+  val intWiden = fus.collectFirst { case f: IntegerPipe if f.widenSource.nonEmpty =>
+    val source = IO(Input(new IntegerWidenSource(dLen)))
+    f.widenSource.get := source
+    source
+  }
   val nFUs = fus.size
 
   val pipe_fus: Seq[(PipelinedFunctionalUnit, Int)] = fus.zipWithIndex.collect { case (f: PipelinedFunctionalUnit, i: Int) => (f, i) }
   val iter_fus: Seq[(IterativeFunctionalUnit, Int)] = fus.zipWithIndex.collect { case (f: IterativeFunctionalUnit, i: Int) => (f, i) }
+  private val waitingDivs = fus.collect { case f: FPDivSqrt => f.waitingHazard }.flatten
 
   val maxPipeDepth = (pipe_fus.map(_._1.depth) :+ 0).max
   val packProducer = fus.collectFirst { case f: FPFMAPipe if f.blockPort => f }
-  val packConsumer = fus.collectFirst { case f: FPLowPrecisionFU if f.packInput.nonEmpty => f }
+  val packConsumer = fus.collectFirst { case f: FPConversionPipe if f.packInput.nonEmpty => f }
   val packOut = packProducer.map(f => IO(Output(chiselTypeOf(f.toPack.get))))
   val packBack = packProducer.map(f => IO(Input(chiselTypeOf(f.fromPack.get))))
   val pipePackSlots = packProducer.map(_ => IO(Output(Vec(maxPipeDepth, Valid(UInt(3.W))))))
@@ -33,7 +42,7 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
 
   val io = IO(new Bundle {
     val iss = Flipped(Decoupled(new ExecuteMicroOpWithData(nFUs)))
-    val iter_hazards = Output(Vec(iter_fus.size, Valid(new PipeHazard(maxPipeDepth))))
+    val iter_hazards = Output(Vec(iter_fus.size + waitingDivs.size, Valid(new PipeHazard)))
     val iter_write = Decoupled(new VectorWrite(dLen))
     val iterWriteVat = Output(UInt(vParams.vatSz.W))
     val iterWriteForwardable = Output(Bool())
@@ -46,10 +55,8 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
     val completed = Output(Valid(UInt(vParams.vatSz.W)))
     val scalar_write = Decoupled(new ScalarWrite)
 
-    val pipe_hazards = Output(Vec(maxPipeDepth, Valid(new PipeHazard(maxPipeDepth))))
+    val pipe_hazards = Output(Vec(maxPipeDepth, Valid(new PipeHazard)))
 
-    val set_vxsat = Output(Bool())
-    val set_fflags = Output(Valid(UInt(5.W)))
     val tagged_vxsat = Output(Vec(nFUs, Valid(UInt(vParams.vatSz.W))))
     val tagged_fflags = Output(Vec(nFUs, Valid(new VectorFPFlags)))
     val busy = Output(Bool())
@@ -80,9 +87,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
   io.completed.valid := false.B
   io.completed.bits := DontCare
   io.busy := false.B
-  io.set_vxsat := fus.map(_.io.set_vxsat).orR
-  io.set_fflags.valid := fus.map(_.io.set_fflags.valid).orR
-  io.set_fflags.bits := fus.map(f => Mux(f.io.set_fflags.valid, f.io.set_fflags.bits, 0.U)).reduce(_|_)
   for ((fu, i) <- fus.zipWithIndex) {
     io.tagged_vxsat(i).valid := fu.io.set_vxsat
     io.tagged_vxsat(i).bits := io.tagged_fflags(i).bits.vat
@@ -103,8 +107,8 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
   if (pipe_fus.size > 0) {
     val pipe_valids    = Seq.fill(maxPipeDepth)(RegInit(false.B))
     val pipe_bits      = Seq.fill(maxPipeDepth)(Reg(new ExecuteMicroOpWithData(nFUs)))
-    // Decode controls on the same edge as pipe_bits, without adding a stage.
-    // Clear every bubble so invalid FU inputs keep their original zero values.
+    // A bubble clears the FU tokens. The input register samples every cycle
+    // so the late arbitration grant only enables tokens, not all operand bits.
     val pipe_fu_live   = Seq.fill(maxPipeDepth)(RegInit(0.U(nFUs.W)))
     val pipe_fu_write  = Seq.fill(maxPipeDepth)(RegInit(0.U(nFUs.W)))
 
@@ -113,9 +117,7 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
     pipe_fu_live.head := Mux(pipe_iss, io.iss.bits.fu_sel, 0.U)
     pipe_fu_write.head := Mux(pipe_iss && io.iss.bits.pipe_depth === 0.U,
       io.iss.bits.fu_sel, 0.U)
-    when (pipe_iss) {
-      pipe_bits.head      := io.iss.bits
-    }
+    pipe_bits.head := io.iss.bits
 
     for (i <- 1 until maxPipeDepth) {
       val fire = pipe_valids(i-1)
@@ -131,8 +133,7 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
     for ((fu, j) <- pipe_fus) {
       for (i <- 0 until fu.depth) {
         fu.io.pipe(i).valid := pipe_fu_live(i)(j)
-        fu.io.pipe(i).bits  := Mux(pipe_fu_live(i)(j),
-          pipe_bits(i), 0.U.asTypeOf(new ExecuteMicroOpWithData(nFUs)))
+        fu.io.pipe(i).bits  := pipe_bits(i)
       }
     }
 
@@ -188,7 +189,7 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
     }
 
     // Compress instructions need special handling
-    val permFU = pipe_fus.map(_._1).collect { case f: PermuteUnit => f }.headOption.foreach { fu =>
+    pipe_fus.map(_._1).collect { case f: PermuteUnit if !f.evuOnly => f }.foreach { fu =>
       when (fu.io.pipe(0).valid) {
         io.pipe_hazards(0).bits.eg := fu.io.write.bits.eg
       }
@@ -227,5 +228,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p
     for (i <- 0 until iter_fus.size) {
       io.iter_hazards(i) := iter_fus(i)._1.io.hazard
     }
+    waitingDivs.zipWithIndex.foreach { case (h, i) => io.iter_hazards(iter_fus.size + i) := h }
   }
 }

@@ -27,7 +27,7 @@ class MaskUnit(depth: Int)(implicit p: Parameters) extends PipelinedFunctionalUn
 
   def accepts(op: ExecuteMicroOp): Bool = (op.opff6.isOneOf(OPFFunct6.wrfunary0) || op.opmf6.isOneOf(OPMFunct6.wrxunary0, OPMFunct6.munary0)) && !scalar_wb_busy
 
-  io.stall := scalar_wb_busy || io.pipe(0).bits.tail
+  io.stall := scalar_wb_busy || (io.pipe(0).valid && io.pipe(0).bits.tail)
 
   io.set_vxsat := false.B
   io.set_fflags.valid := false.B

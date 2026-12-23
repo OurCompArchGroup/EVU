@@ -78,9 +78,12 @@ class EvuInstructionDecodeSpec extends AnyFlatSpec with ChiselScalatestTester wi
       dut.io.lmul.poke(0.U)
       val invalid = Seq((0x60, 0, 0), (0x61, 3, 0), (0x62, 1, 0), (0x65, 1, 0),
         (0x67, 2, 0), (0x68, 0, 0), (0x69, 1, 0), (0x6a, 1, 0),
-        (0x6b, 2, 0), (0x6c, 0, 0), (0x6d, 0, 0), (0x6e, 2, 0), (0x60, 2, 1))
+        (0x6b, 2, 0), (0x6c, 0, 0), (0x6d, 0, 0), (0x6e, 2, 0), (0x60, 2, 1),
+        (0x0f, 2, 1), (0x59, 2, 1), // EXP2 with nonzero S1
+        (0x10, 2, 0), (0x11, 2, 0), (0x52, 2, 0), (0x53, 2, 0)) // reserved S2 defaults to 4
       for ((op, sew, source1) <- invalid) {
         dut.io.instruction.poke(instruction(op, sew, source1 = source1).U)
+        if (Set(0x0f, 0x59, 0x10, 0x11, 0x52, 0x53)(op)) dut.io.legalGroup.expect(false.B)
         dut.io.valid.poke(true.B)
         dut.clock.step()
         dut.io.valid.poke(false.B)

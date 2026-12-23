@@ -1,5 +1,7 @@
 package xiangshan.evu
 
+import xiangshan.evu.backend.ExecuteContextLayout
+
 import chisel3._
 import chisel3.util._
 import xscache.coupledL2.{MatrixField, MatrixKey}
@@ -42,7 +44,6 @@ class EvuPerf extends Bundle {
   val memRequests  = UInt(64.W)
   val memResponses = UInt(64.W)
   val completions  = UInt(64.W)
-  val chained      = UInt(64.W)
   val memoryTagStalls = UInt(64.W)
   val vrfBankConflicts = UInt(64.W)
   val vrfWriteBlocksRead = UInt(64.W)
@@ -133,20 +134,12 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   // vector unit, not a second vector register file.
   private val rvvConfigured = RegInit(false.B)
   private val rvvVl = RegInit((ep.vlenBits / 32).U(log2Ceil(ep.vlenBits + 1).W))
-  private val rvvSew = RegInit(2.U(3.W))
-  private val rvvVta = RegInit(false.B)
-  private val rvvVma = RegInit(false.B)
-  private val rvvVstart = RegInit(0.U(log2Ceil(ep.vlenBits + 1).W))
+  // Keep the architectural encoding, including negative LMUL exponents.
+  // Only the Saturn interface needs sign and magnitude separately.
+  private val rvvType = RegInit(0x10.U(8.W))
+  // EVU has no architectural element restart.
+  private val rvvVstart = 0.U
   private val rvvVill = RegInit(false.B)
-  private val rvvVlmulSign = RegInit(false.B)
-  private val rvvVlmulMag = RegInit(0.U(2.W))
-  // VLMAX is derived from the current vtype.  LMUL fractions are rounded
-  // down just as a bounded hardware implementation must do; illegal zero
-  // lengths are rejected by the command-ready path below.
-  private val rvvBaseVlm = (ep.vlenBytes.U >> rvvSew)
-  private val rvvVlm = Mux(rvvVlmulSign,
-    rvvBaseVlm >> rvvVlmulMag,
-    rvvBaseVlm << rvvVlmulMag)
   private val (bus, edge)     = outer.node.out.head
   require(edge.bundle.dataBits == 512, "EVU must face HBL2 through TLWidthWidget(64)")
   require(ep.mlenBytes <= 64, "EVU logical requests must fit in a line packet")
@@ -177,35 +170,31 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   val useSnapshot = snap.valid
   val configured = Mux(useSnapshot, snap.configured, rvvConfigured)
   val effectiveVl = Mux(useSnapshot, snap.vl, rvvVl)
-  val effectiveType = snap.vtype
-  val effectiveVill = Mux(useSnapshot, snap.configured && snap.vill, rvvVill)
+  val effectiveType = Mux(configured, Mux(useSnapshot, snap.vtype, rvvType), 0.U)
+  val effectiveVill = configured && Mux(useSnapshot, snap.vill, rvvVill)
   val effectiveLmul = effectiveType(2, 0)
   when (configured && stateVectorOp) {
     issuedCommand.bits.vl := effectiveVl
-    issuedCommand.bits.sew := Mux(useSnapshot, effectiveType(5, 3), rvvSew)
+    issuedCommand.bits.sew := effectiveType(5, 3)
     // Once vtype.vill is set, any following vector operation is an
     // architectural illegal instruction until a legal xvsetvli/xvsetvl
     // reconfigures the unit. Route it through the normal completion path so
     // software cannot deadlock on a command whose VL is zero.
     when (effectiveVill) { issuedCommand.bits.opcode := EvuOpcode.Invalid }
   }
-  val controlRoute = Seq(EvuOpcode.SetVli, EvuOpcode.SetVl)
-    .map(issuedCommand.bits.opcode === _).reduce(_ || _)
   // The backend also completes invalid raw commands with Illegal, including VL=0.
-  val saturnRoute = !controlRoute
-  control.io.command.valid := issuedCommand.valid && controlRoute
+  control.io.command.valid := issuedCommand.valid && stateControl
   control.io.command.bits := issuedCommand.bits
-  vectorBackend.io.vta := Mux(useSnapshot, configured && effectiveType(6), rvvVta)
-  vectorBackend.io.vma := Mux(useSnapshot, configured && effectiveType(7), rvvVma)
-  vectorBackend.io.vlmulSign := Mux(useSnapshot, configured && effectiveLmul(2), rvvVlmulSign)
-  vectorBackend.io.vlmulMag := Mux(useSnapshot, Mux(!configured, 0.U, Mux(effectiveLmul(2), (8.U - effectiveLmul)(1, 0), effectiveLmul(1, 0))), rvvVlmulMag)
-  vectorBackend.io.vstart := Mux(useSnapshot, 0.U, rvvVstart)
+  vectorBackend.io.vta := effectiveType(6)
+  vectorBackend.io.vma := effectiveType(7)
+  vectorBackend.io.vlmulSign := effectiveLmul(2)
+  vectorBackend.io.vlmulMag := Mux(effectiveLmul(2), (8.U - effectiveLmul)(1, 0), effectiveLmul(1, 0))
+  vectorBackend.io.vstart := rvvVstart
   vectorBackend.io.vill := effectiveVill
-  vectorBackend.io.command.valid := issuedCommand.valid && saturnRoute
+  vectorBackend.io.command.valid := issuedCommand.valid && stateVectorOp
   vectorBackend.io.command.bits := issuedCommand.bits
   vectorBackend.io.flush := io.flush
-  issuedCommand.ready := Mux(saturnRoute, vectorBackend.io.command.ready,
-    Mux(controlRoute, control.io.command.ready, false.B))
+  issuedCommand.ready := Mux(stateControl, control.io.command.ready, vectorBackend.io.command.ready)
   // The command table admits reuse of the retiring row in this same cycle.
   commandArbiter.io.out.ready := issuedCommand.ready && !io.flush && hasJobSlot
   val completionArbiter = Module(new Arbiter(new EvuCommandResult(ep), 2))
@@ -219,32 +208,13 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   }
   commandTable.io.result <> completionArbiter.io.out
   io.completion <> commandTable.io.completion
-  when(io.completion.fire) {
-    // A successful vector instruction retires all elements.  On an
-    // exception, retain vstart so software can restart from the faulting
-    // element.
-    when(!io.completion.bits.exception) { rvvVstart := 0.U }
-  }
   control.io.flush := io.flush
-  when(issuedCommand.fire) {
-    when (stateControl && !useSnapshot) {
-      rvvConfigured := true.B
-      // The low eight bits of aux use the architectural vtype layout:
-      // vlmul[2:0], vsew[5:3], vta[6], vma[7].
-      val newVlmulSign = issuedCommand.bits.aux(2)
-      val newVlmulMag = Mux(newVlmulSign, (8.U - issuedCommand.bits.aux(2, 0))(1, 0),
-        issuedCommand.bits.aux(1, 0))
-      val (newVl, effectiveSew, illegalVtype) = EvuVtype.configure(ep,
-        issuedCommand.bits.vl, issuedCommand.bits.aux)
-      rvvVill := illegalVtype
-      rvvVl := newVl
-      rvvSew := effectiveSew
-      rvvVta := issuedCommand.bits.aux(6)
-      rvvVma := issuedCommand.bits.aux(7)
-      rvvVlmulSign := newVlmulSign
-      rvvVlmulMag := newVlmulMag
-      rvvVstart := 0.U
-    }
+  when(control.io.command.fire && !useSnapshot) {
+    val next = EvuConfigRules.normalize(ep, issuedCommand.bits.vl, issuedCommand.bits.aux)
+    rvvConfigured := true.B
+    rvvVill := next.vill
+    rvvVl := next.vl
+    rvvType := next.vtype
   }
   io.jobStatus := commandTable.io.state
   io.jobEpoch := currentEpoch
@@ -252,7 +222,8 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     currentEpoch := currentEpoch + 1.U
     rvvConfigured := false.B
     rvvVill := false.B
-    rvvVstart := 0.U
+    rvvType := 0x10.U
+    rvvVl := (ep.vlenBits / 32).U
   }
 
   bus.b.ready := false.B
@@ -269,11 +240,9 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   val tagRouter = Module(new EvuMemoryTagRouter(ep))
   // VMU beats are MLEN-aligned and divide a cache line. With coalescing, all
   // requests leaving the coalescer are full physical Gets or preserved Puts.
-  val lineAdapter = Module(new EvuHbl2LineAdapter(ep, alignedOnly = ep.vmuLineCoalescing))
-  val vmuLines = Module(new EvuVmuLineCoalescer(ep))
+  val lineAdapter = Module(new EvuHbl2LineAdapter(ep, coalescedLines = ep.vmuLineCoalescing))
+  val vmuLines = Module(new EvuVmuLineCoalescer(ep, alignedLines = ep.mlenBytes == 64))
   vmuLines.io.flush := io.flush
-  vmuLines.io.storePending := vectorBackend.io.memoryStorePending
-  vmuLines.io.drain := io.drain.request.valid
   tagRouter.io.flush := io.flush
   tagRouter.io.adapterBusy := lineAdapter.io.busy
   tagRouter.io.client <> vmuLines.io.memory
@@ -315,15 +284,20 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   bus.a.valid := physicalReq.valid && legal
   bus.a.bits := Mux(physicalReq.bits.write, putReq, getReq)
   // Unsupported addresses complete locally, including requests draining a flush.
-  val accessErrors = Module(new Queue(new EvuLineMemoryResponse(ep), ep.maxMemOutstanding))
+  // Local access faults differ only by source. Keep the same queue credits
+  // across flush; the line adapter still needs each response to drain its tag.
+  val accessErrors = Module(new Queue(UInt(ep.memoryTagWidth.W), ep.maxMemOutstanding))
   accessErrors.io.enq.valid := physicalReq.valid && !legal
-  accessErrors.io.enq.bits.data := 0.U
-  accessErrors.io.enq.bits.error := true.B
-  accessErrors.io.enq.bits.fault := EvuFault.Access
-  accessErrors.io.enq.bits.tag := physicalReq.bits.tag
+  accessErrors.io.enq.bits := physicalReq.bits.tag
   physicalReq.ready := Mux(legal, bus.a.ready, accessErrors.io.enq.ready)
   val busResponses = Module(new Arbiter(new EvuLineMemoryResponse(ep), 2))
-  busResponses.io.in(0) <> accessErrors.io.deq
+  val localFault = busResponses.io.in(0)
+  localFault.valid := accessErrors.io.deq.valid
+  localFault.bits.tag := accessErrors.io.deq.bits
+  localFault.bits.data := 0.U
+  localFault.bits.error := true.B
+  localFault.bits.fault := EvuFault.Access
+  accessErrors.io.deq.ready := localFault.ready
   busResponses.io.in(1).valid := bus.d.valid
   busResponses.io.in(1).bits.data := bus.d.bits.data
   busResponses.io.in(1).bits.error := bus.d.bits.denied || bus.d.bits.corrupt
@@ -347,15 +321,18 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   io.storeTrace.bits := physicalStores(bus.d.bits.source)
   when(bus.d.fire) { tracedStore(bus.d.bits.source) := false.B }
   when(io.flush) { tracedStore.foreach(_ := false.B) }
-  lineAdapter.io.memory.resp <> busResponses.io.out
-  memoryBusy := lineAdapter.io.busy || tagRouter.io.busy || vmuLines.io.busy
+  // Keep accepted D beats and local faults across flush: the adapter still
+  // owns their physical tags and must drain them before reuse.
+  val responseBuffer = Module(new Queue(new EvuLineMemoryResponse(ep), 2))
+  responseBuffer.io.enq <> busResponses.io.out
+  lineAdapter.io.memory.resp <> responseBuffer.io.deq
+  memoryBusy := responseBuffer.io.deq.valid || lineAdapter.io.busy || tagRouter.io.busy || vmuLines.io.busy
   when(bus.d.valid) {
     assert(bus.d.bits.source < ep.maxMemOutstanding.U, "EVU HBL2 response source out of range")
   }
 
   io.busy := control.io.busy || vectorBackend.io.busy ||
-    dispatchAdapter.io.out.valid || io.dispatch.valid || memoryBusy || jobValid.asUInt.orR ||
-    commandTable.io.busy
+    dispatchAdapter.io.out.valid || io.dispatch.valid || memoryBusy || commandTable.io.busy
   val drainPending = RegInit(false.B)
   io.drain.request.ready := !drainPending && !io.flush
   when(io.drain.request.fire) { drainPending := true.B }
@@ -375,7 +352,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     when(io.completion.fire) { pendingSnapshot := true.B }
     snapshot.bits.vr := vectorBackend.io.debugVrf.get.asUInt.asTypeOf(snapshot.bits.vr)
     snapshot.bits.csr(0) := rvvVl
-    snapshot.bits.csr(1) := Cat(rvvVill, 0.U(55.W), rvvVma, rvvVta, rvvSew, rvvVlmulSign, rvvVlmulMag)
+    snapshot.bits.csr(1) := Cat(rvvVill, 0.U(55.W), rvvType)
     snapshot.bits.csr(2) := rvvVstart
     snapshot.bits.csr(3) := ep.vlenBytes.U
     snapshot.bits.csr(4) := rvvConfigured
@@ -386,7 +363,6 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   val perfMemRequests = RegInit(0.U(64.W))
   val perfMemResponses = RegInit(0.U(64.W))
   val perfCompletions = RegInit(0.U(64.W))
-  val perfChained = RegInit(0.U(64.W))
   val perfMemoryTagStalls = RegInit(0.U(64.W))
   val perfVmuLoadMerges = RegInit(0.U(64.W))
   val perfVmuStoreMerges = RegInit(0.U(64.W))
@@ -401,7 +377,6 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     perfMemRequests := 0.U
     perfMemResponses := 0.U
     perfCompletions := 0.U
-    perfChained := 0.U
     perfMemoryTagStalls := 0.U
     perfVmuLoadMerges := 0.U
     perfVmuStoreMerges := 0.U
@@ -412,7 +387,6 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     when(memReq.fire) { perfMemRequests := perfMemRequests + 1.U }
     when(memResp.fire) { perfMemResponses := perfMemResponses + 1.U }
     when(io.completion.fire) { perfCompletions := perfCompletions + 1.U }
-    when(issuedCommand.fire && issuedCommand.bits.chain) { perfChained := perfChained + 1.U }
     when(tagRouter.io.tagStall) { perfMemoryTagStalls := perfMemoryTagStalls + 1.U }
     when(vmuLines.io.loadMerge) { perfVmuLoadMerges := perfVmuLoadMerges + 1.U }
     when(vmuLines.io.storeMerge) { perfVmuStoreMerges := perfVmuStoreMerges + 1.U }
@@ -423,7 +397,6 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   io.perf.memRequests := perfMemRequests
   io.perf.memResponses := perfMemResponses
   io.perf.completions := perfCompletions
-  io.perf.chained := perfChained
   io.perf.memoryTagStalls := perfMemoryTagStalls
   io.perf.vrfBankConflicts := vectorBackend.io.vrfPerf.bankConflicts
   io.perf.vrfWriteBlocksRead := vectorBackend.io.vrfPerf.writeBlocksRead
@@ -499,7 +472,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     when(io.drain.response.fire) {
       drainIndex := drainIndex + 1.U
       when(trace.asBool) {
-        printf(p"[EVU-CONFIG] drain=${drainIndex} dlen=${ep.dlenBits.U} mlen=${ep.mlenBits.U} vlen=${ep.vlenBits.U} fma_contexts=${ep.fmaOrdinaryContexts.U} int_contexts=${(if (ep.splitFpIssue) 2 else 1).U} reduction_contexts=${ep.reductionContexts.U} reduction_owner_lookahead=1 oldest_completion=1 fp32_div_lanes=${(if (ep.parallelFp32Div) ep.dlenBits / 32 else 1).U} slide_prefetch=${ep.slidePrefetch.B} command_depth=${ep.commandDepth.U} unified_commands=1 completion_fifo=0\n")
+        printf(p"[EVU-CONFIG] drain=${drainIndex} dlen=${ep.dlenBits.U} mlen=${ep.mlenBits.U} vlen=${ep.vlenBits.U} fma_contexts=${ExecuteContextLayout.forPath("fp_fma", ep).ordinary.U} int_contexts=${ExecuteContextLayout.forPath("int", ep).ordinary.U} reduction_contexts=${ep.reductionContexts.U} reduction_owner_lookahead=1 oldest_completion=1 fp32_div_lanes=${(if (ep.parallelFp32Div) ep.dlenBits / 32 else 1).U} slide_prefetch=${ep.slidePrefetch.B} command_depth=${ep.commandDepth.U} unified_commands=1 completion_fifo=0\n")
         printf(p"[EVU-JOB] drain=${drainIndex} full=${jobPerf.io.full} head=${jobPerf.io.headBlocked} release=${jobPerf.io.fullRelease}\n")
         printf(p"[EVU-VMU] drain=${drainIndex} t=${perfCycles} cmd=${memoryCounters(0)} tag=${memoryCounters(1)} get=${memoryCounters(2)} put=${memoryCounters(3)} partial=${memoryCounters(4)} full=${memoryCounters(5)} ack=${memoryCounters(6)} entry=${memoryCounters(7)} win=${vectorBackend.io.memoryOrderStalls} merge=${perfVmuStoreMerges} rmwget=${rmwGets} rmwmerge=${rmwMerges}\n")
         val exe = vectorBackend.io.executionPerf

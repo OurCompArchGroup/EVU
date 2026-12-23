@@ -6,7 +6,7 @@ import org.chipsalliance.cde.config._
 import xiangshan.evu.common._
 import xiangshan.evu.insns._
 
-class SpecialSequencerIO(directLoad: Boolean)(implicit p: Parameters) extends SequencerIO(new SpecialMicroOp) {
+class SpecialSequencerIO(implicit p: Parameters) extends SequencerIO(new SpecialMicroOp) {
   val rvs2 = Decoupled(new VectorReadReq)
   val rvm  = Decoupled(new VectorReadReq)
   val e0Read = Output(Bool())
@@ -24,12 +24,11 @@ class SpecialSequencerIO(directLoad: Boolean)(implicit p: Parameters) extends Se
   val rvm_data = Output(UInt(dLen.W))
   val acc_fu_resp = Input(Valid(new VectorWrite(dLen)))
   val acc_fu_resp_slot = Input(UInt(2.W))
-  val acc_load = Option.when(directLoad)(Flipped(Valid(UInt(dLen.W))))
   val acc_done = Input(Bool())
 }
 
 class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, contexts: Int = 1,
-    dynamicContext: Boolean = false, directLoad: Boolean = false)(implicit p: Parameters) extends Sequencer[SpecialMicroOp]()(p) {
+    dynamicContext: Boolean = false)(implicit p: Parameters) extends Sequencer[SpecialMicroOp]()(p) {
   def accepts(inst: VectorIssueInst) = {
     val needs_mask = inst.vmu && (!inst.vm && inst.mop =/= mopUnit)
     val needs_index = inst.vmu && inst.mop(0)
@@ -40,11 +39,11 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
     val directMinMax = VectorFastPaths.singleGroupMinMaxInstruction(inst, dLen,
       vParams.fp32MinMaxTree && vParams.singleGroupMinMax)
     val reduction = !inst.vmu && ctrl.bool(Reduction) && !directMinMax
-    ((needs_mask || needs_index || gather) && (context == 0).B) ||
+    ((gather || (!vParams.evuCommandSubset.B && (needs_mask || needs_index))) && (context == 0).B) ||
       (reduction && (dynamicContext.B || (inst.vat % contexts.U) === context.U))
   }
 
-  val io = IO(new SpecialSequencerIO(directLoad))
+  val io = IO(new SpecialSequencerIO)
 
   val valid = RegInit(false.B)
   val rvs2Captured = RegInit(false.B)
@@ -56,13 +55,11 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
   val eidx  = Reg(UInt(log2Ceil(maxVLMax).W))
   val rvs2_mask = Reg(UInt(egsTotal.W))
   val rvm_mask = Reg(UInt(egsPerVReg.W))
-  val head = Reg(Bool())
   val slide_offset = Reg(UInt((1+log2Ceil(maxVLMax)).W))
   val acc_e0 = Reg(Bool())
   val acc_busy = RegInit(VecInit.fill(4)(false.B))
   val acc_regs = Reg(Vec(4, Vec(dLenB, UInt(8.W))))
   val acc_init_sel = Reg(Vec(6, Bool()))
-  val acc_elementwise = Reg(Bool())
 
 
   val slide = !inst.vmu && inst.funct3 =/= OPIVV
@@ -70,7 +67,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
   val rs2 = Mux(inst.rs1_is_rs2, inst.rs1, inst.rs2)
   val gatherei16 = inst.funct3 === OPIVV && inst.opif6 === OPIFunct6.rgatherei16
   val elementwise = !inst.vmu && !slide
-  val vd_eew = inst.vconfig.vtype.vsew + inst.wide_vd
+  val vd_eew = (inst.vconfig.vtype.vsew + inst.wide_vd)(1, 0)
 
   val renvm = inst.renvm
   val renv2 = Mux(acc, acc_e0, inst.renv2)
@@ -84,7 +81,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
   val next_eidx = get_next_eidx(eff_vl, eidx, incr_eew, 0.U, false.B, elementwise, dLen)
   val tail = next_eidx === eff_vl
 
-  io.dis.ready := !valid || (tail && io.iss.fire && !io.dis_stall && !acc)
+  io.dis.ready := dispatchReady(valid, tail && io.iss.fire && !acc)
 
   when (io.dis.fire) {
     rvs2Captured := false.B
@@ -111,9 +108,8 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
 
     rvs2_mask := Mux(dis_inst.renv2, FillInterleaved(egsPerVReg, renv2_arch_mask), 0.U)
     rvm_mask := Mux(dis_inst.renvm, ~(0.U(egsPerVReg.W)), 0.U)
-    head := true.B
 
-    val dis_vd_eew = dis_inst.vconfig.vtype.vsew + dis_inst.wide_vd
+    val dis_vd_eew = (dis_inst.vconfig.vtype.vsew + dis_inst.wide_vd)(1, 0)
     val acc_init_fp_pos = dis_inst.opff6 === OPFFunct6.fredmin
     val acc_init_fp_neg = dis_inst.opff6 === OPFFunct6.fredmax
 
@@ -144,12 +140,14 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
     rvs2Captured := false.B
     rvmCaptured := false.B
     valid := !tail
-    head := false.B
   }
 
   io.vat := inst.vat
   io.seq_hazard.valid := valid && (!acc || acc_e0)
-  io.seq_hazard.bits.rintent := hazardMultiply(Mux(acc, get_arch_mask(inst.rs1, 0.U), rvs2_mask | rvm_mask))
+  // The accumulator seed reads element zero. A sequencer advertises EG bits,
+  // unlike the architectural register mask in the issue queue.
+  val seedEg = getEgId(inst.rs1, 0.U, vd_eew, false.B)
+  io.seq_hazard.bits.rintent := Mux(acc, UIntToOH(seedEg, egsTotal), rvs2_mask | rvm_mask)
   io.seq_hazard.bits.wintent := false.B
   io.seq_hazard.bits.vat := inst.vat
 
@@ -159,23 +157,19 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
   val raw_hazard = ((vm_read_oh | vs2_read_oh) & io.older_writes) =/= 0.U
   val data_hazard = raw_hazard
 
-  val oldest = inst.vat === io.vat_head
 
   io.rvs2.valid := valid && !data_hazard && renv2 && !rvs2Captured
   io.rvs2.bits.eg := Mux(acc,
-    getEgId(inst.rs1, 0.U, vd_eew, false.B),
+    seedEg,
     getEgId(rs2, eidx, incr_eew, false.B)
   )
-  io.rvs2.bits.oldest := oldest
   io.rvs2.bits.lastOperand := false.B
 
   io.rvm.valid := valid && !data_hazard && renvm && !rvmCaptured
   io.rvm.bits.eg := getEgId(0.U, eidx, 0.U, true.B)
-  io.rvm.bits.oldest := oldest
   io.rvm.bits.lastOperand := false.B
 
   io.busy := valid
-  io.head := Mux(acc, acc_e0, head)
 
   when (io.rvs2.fire) { rvs2Data := io.acc_init_resp; rvs2Captured := true.B }
   when (io.rvm.fire) { rvmData := io.rvm_resp; rvmCaptured := true.B }
@@ -216,49 +210,36 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int = 0, cont
   val acc_resp_hit = io.acc_fu_resp.valid && io.acc_fu_resp_slot === io.acc_slot
   val acc_other_resp_hit = io.acc_fu_resp.valid && io.acc_fu_resp_slot === io.acc_other_slot
   io.acc_return := acc_resp_hit || (io.acc_merge && acc_other_resp_hit)
-  val acc_selected_busy = acc_busy(io.acc_slot) && !acc_resp_hit
-  val acc_other_busy = acc_busy(io.acc_other_slot) && !acc_other_resp_hit
-  io.acc_data.valid := valid && acc && !acc_e0 && !acc_selected_busy && (!io.acc_merge || !acc_other_busy)
-  // Forward the same masked value that the accumulator register will commit.
-  val acc_resp_mask = FillInterleaved(8,
-    VecInit.tabulate(dLenB)(i => io.acc_fu_resp.bits.mask(i * 8)).asUInt)
-  def forwarded(slot: UInt): UInt =
-    (io.acc_fu_resp.bits.data & acc_resp_mask) | (acc_regs(slot).asUInt & ~acc_resp_mask)
-  io.acc_data.bits := Mux(acc_resp_hit, forwarded(io.acc_slot), acc_regs(io.acc_slot).asUInt)
-  io.acc_other_data := Mux(acc_other_resp_hit, forwarded(io.acc_other_slot), acc_regs(io.acc_other_slot).asUInt)
+  // Commit the masked return before reusing this slot. Other slots can
+  // still issue in parallel. A merge needs both registered values.
+  io.acc_data.valid := valid && acc && !acc_e0 && !acc_busy(io.acc_slot) &&
+    (!io.acc_merge || !acc_busy(io.acc_other_slot))
+  io.acc_data.bits := acc_regs(io.acc_slot).asUInt
+  io.acc_other_data := acc_regs(io.acc_other_slot).asUInt
 
   when (io.acc_done && acc) {
     valid := false.B
   }
 
-  // Direct initialization shares the registered write port; it is not a
-  // combinational return to the operation that supplied the data.
-  val load = io.acc_load.map(_.valid).getOrElse(false.B)
-  val writeData = io.acc_load.map(v => Mux(load, v.bits, io.acc_fu_resp.bits.data)).getOrElse(io.acc_fu_resp.bits.data)
-  val writeSlot = Mux(load, io.acc_slot, io.acc_fu_resp_slot)
-  when(load) {
-    assert(!io.acc_fu_resp.valid && io.acc_data.fire && !acc_busy(io.acc_slot))
-    assert(io.acc_slot =/= 0.U || acc_regs(0).asUInt(31, 0) === 0.U)
-  }
   for (slot <- 0 until 4) {
-    when ((io.acc_fu_resp.valid || load) && writeSlot === slot.U) {
+    when (io.acc_fu_resp.valid && io.acc_fu_resp_slot === slot.U) {
       acc_busy(slot) := false.B
       for (i <- 0 until dLenB) {
-        when (load || io.acc_fu_resp.bits.mask(i*8)) {
-          acc_regs(slot)(i) := writeData >> (i*8)
+        when (io.acc_fu_resp.bits.mask(i*8)) {
+          acc_regs(slot)(i) := io.acc_fu_resp.bits.data(8*i+7, 8*i)
         }
       }
     }
     when (io.acc_data.fire && io.acc_slot === slot.U) {
-      acc_busy(slot) := !load
+      acc_busy(slot) := true.B
     }
   }
 
   when (io.iss.fire && !tail) {
-    when (next_is_new_eg(eidx, next_eidx, incr_eew, false.B) && vParams.enableChaining.B) {
+    when (next_is_new_eg(eidx, next_eidx, incr_eew, false.B)) {
       rvs2_mask := rvs2_mask & ~vs2_read_oh
     }
-    when (next_is_new_eg(eidx, next_eidx, 0.U, true.B) && vParams.enableChaining.B) {
+    when (next_is_new_eg(eidx, next_eidx, 0.U, true.B)) {
       rvm_mask := rvm_mask & ~UIntToOH(io.rvm.bits.eg)
     }
     eidx := next_eidx

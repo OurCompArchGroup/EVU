@@ -6,7 +6,7 @@ import org.chipsalliance.cde.config._
 import freechips.rocketchip.tile.{CoreBundle, CoreModule}
 import freechips.rocketchip.util._
 import xiangshan.evu.common._
-import utility.{ParallelMax, PerfCounterOptionsKey, XSPerfLevel, XSPerfReference}
+import utility.{PerfCounterOptionsKey, XSPerfLevel, XSPerfReference}
 import utility.sram.SRAMTemplate
 
 // A request accepted in cycle N returns in cycle N+1, without response backpressure.
@@ -17,12 +17,12 @@ class SramReadIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorP
 }
 
 // Legacy clients consume data on req.fire; acknowledge only the matching response.
-class RegisterReadCollector(writePorts: Int = 0, hasPrefetch: Boolean = true)(implicit p: Parameters)
+class RegisterReadCollector(writePorts: Int = 0, hasPrefetch: Boolean = true, fixedLatency: Boolean = false)(implicit p: Parameters)
     extends CoreModule()(p) with HasVectorParams {
   val io = IO(new Bundle {
     val client = Flipped(new VectorReadIO)
     val memory = new SramReadIO
-    val prefetch = Input(Valid(new VectorReadReq))
+    val prefetch = Input(Valid(new VectorReadHint))
     val bypass = Input(Bool())
     val invalidate = Input(Vec(writePorts, Valid(UInt(log2Ceil(egsTotal).W))))
     val prefetched = Output(Bool())
@@ -35,108 +35,159 @@ class RegisterReadCollector(writePorts: Int = 0, hasPrefetch: Boolean = true)(im
     val held = Output(Bool())
   })
 
-  val pending = RegInit(false.B)
   val requestedEg = Reg(UInt(log2Ceil(egsTotal).W))
   val speculativeReg = Option.when(hasPrefetch)(RegInit(false.B))
   val bufferedReg = Option.when(hasPrefetch)(RegInit(false.B))
   val speculative = speculativeReg.getOrElse(false.B)
   val buffered = bufferedReg.getOrElse(false.B)
-  val invalidated = RegInit(false.B)
+  // The 1RW VRF returns exactly one cycle after acceptance. Its response
+  // already records the bank grant; only variable-latency clients need a tag
+  // for an outstanding response and a sticky invalidation while it drains.
+  val pendingReg = Option.unless(fixedLatency)(RegInit(false.B))
+  val invalidatedReg = Option.unless(fixedLatency)(RegInit(false.B))
+  val pending = pendingReg.getOrElse(buffered || io.memory.resp.valid)
+  val invalidated = invalidatedReg.getOrElse(false.B)
+  if (fixedLatency) {
+    assert(io.memory.resp.valid === RegNext(io.memory.req.fire, false.B),
+      "A synchronous VRF read must return exactly one cycle after its grant")
+  }
   val data = Option.when(hasPrefetch)(Reg(UInt(dLen.W)))
   val matches = io.client.req.bits.eg === requestedEg
   val rewritten = io.invalidate.map(w => w.valid && w.bits === requestedEg).foldLeft(false.B)(_ || _)
   val obsolete = invalidated || rewritten || (io.bypass && matches)
   val available = pending && (buffered || io.memory.resp.valid)
-  io.client.req.ready := available && matches && io.client.req.valid && !obsolete && !reset.asBool
+  // Production callers withdraw a request when the operand is bypassed.
+  // Return eligibility needs only the saved row and the write invalidations;
+  // a late forwarding decision must not be re-tested in the ready path.
+  val eligible = available && matches && !rewritten && !reset.asBool
+  if (fixedLatency) {
+    assert(!(io.bypass && io.client.req.valid), "Bypassed operand also requested the VRF")
+    io.client.req.ready := eligible
+  } else {
+    io.client.req.ready := eligible && io.client.req.valid && !invalidated && !io.bypass
+  }
   io.client.resp := data.map(d => Mux(buffered, d, io.memory.resp.bits)).getOrElse(io.memory.resp.bits)
   val discard = available && !io.client.req.fire &&
     (obsolete || (!speculative && !io.client.req.valid) || (io.client.req.valid && !matches))
-  io.held := available && !io.client.req.fire && !discard
+  val evicted = fixedLatency.B && io.memory.req.valid && available && !io.client.req.fire
+  io.held := available && !io.client.req.fire && !discard && !evicted
   val canIssue = !pending || io.client.req.fire || discard
-  val demand = io.client.req.valid && !io.client.req.fire
+  val miss = io.client.req.valid && !io.client.req.ready
+  // The synchronous path offers a registered address to the bank. A live
+  // demand may replace a stale offer; acceptance is still the SRAM grant.
+  val offered = if (fixedLatency) io.memory.req.valid else false.B
+  val requestingClientEg = io.memory.req.bits.eg === io.client.req.bits.eg
+  val inBank = offered && requestingClientEg
+  val demand = miss && !inBank
+  // A consecutive reader can reuse the complete SRAM row already captured
+  // for this port. Forwarded slices never enter this buffer. A new offer,
+  // rewrite or bypass still invalidates it before another consumer can fire.
+  val reuse = if (fixedLatency && hasPrefetch) {
+    io.client.req.fire && !offered && io.prefetch.valid && io.prefetch.bits.eg === requestedEg
+  } else false.B
+  val hint = WireInit(io.client.req.bits)
+  // A peer can complete later than this port. Its next row may already be
+  // returning (or held) while this operand is captured in the sequencer.
+  // Refill the address stage in that cycle without consuming the held row.
+  val advanceHeld = if (fixedLatency && hasPrefetch) !offered && !io.client.req.valid &&
+    available && !obsolete && io.prefetch.valid && io.prefetch.bits.eg === requestedEg &&
+    io.prefetch.bits.canAdvance else false.B
   val usePrefetch = if (hasPrefetch) {
     val bypassesHint = io.bypass && io.prefetch.bits.eg === io.client.req.bits.eg
-    io.prefetch.valid && !demand && !bypassesHint
+    val alreadyOffered = offered && io.memory.req.bits.eg === io.prefetch.bits.eg
+    val advance = advanceHeld || ((alreadyOffered || reuse) && io.prefetch.bits.canAdvance && io.client.req.fire)
+    hint.eg := Mux(advance, io.prefetch.bits.advanceEg, io.prefetch.bits.eg)
+    hint.lastOperand := false.B
+    io.prefetch.valid && !demand && !bypassesHint && ((!reuse && !alreadyOffered) || advance)
   } else false.B
-  io.memory.req.valid := canIssue &&
-    (usePrefetch || demand) && !reset.asBool
-  io.memory.req.bits := (if (hasPrefetch) Mux(usePrefetch, io.prefetch.bits, io.client.req.bits) else io.client.req.bits)
-  io.memory.speculative := usePrefetch
-  io.prefetched := io.memory.req.fire && usePrefetch
+  val offerValid = (canIssue || advanceHeld) && (usePrefetch || demand)
+  val offerBits = if (hasPrefetch) Mux(usePrefetch, hint, io.client.req.bits) else io.client.req.bits
+  if (fixedLatency) {
+    // A grant can overlap preparation of the next hint. On a lost grant
+    // retain the demanded row, promoting a matching hint to demand priority.
+    // A bank conflict can fall in the empty cycle while EVU loads a new head.
+    // Retry its still-live hint at speculative priority; a miss always takes over.
+    val keepHint = if (hasPrefetch) io.memory.req.valid && io.memory.speculative &&
+      !miss && io.prefetch.valid && io.memory.req.bits.eg === io.prefetch.bits.eg else false.B
+    val retry = ((inBank && miss) || keepHint) && !io.memory.req.ready
+    io.memory.req.valid := RegNext(retry || offerValid, false.B) && !reset.asBool
+    io.memory.req.bits := RegEnable(offerBits, offerValid && !retry)
+    io.memory.speculative := RegNext(Mux(retry, keepHint, usePrefetch), false.B)
+  } else {
+    io.memory.req.valid := offerValid && !reset.asBool
+    io.memory.req.bits := offerBits
+    io.memory.speculative := usePrefetch
+  }
+  io.prefetched := io.memory.req.fire && io.memory.speculative
   io.prefetchUsed := io.client.req.fire && speculative
   io.bufferedPrefetchUsed := io.prefetchUsed && buffered
-  io.prefetchDiscarded := discard && speculative
+  io.prefetchDiscarded := (discard || evicted) && speculative
   io.demandPrefetchWait := io.client.req.valid && pending && speculative && !matches && !available
-  val requestingClientEg = io.memory.req.bits.eg === io.client.req.bits.eg
   io.grantWait := io.client.req.valid && io.memory.req.valid && requestingClientEg && !io.memory.req.ready
   io.responseWait := io.client.req.valid && !io.client.req.ready &&
-    ((io.memory.req.fire && requestingClientEg) ||
+    ((fixedLatency.B && !inBank) || (io.memory.req.fire && requestingClientEg) ||
       (matches && pending && !buffered && !io.memory.resp.valid))
 
   // An untagged SRAM response must drain before the collector can be reused.
-  when (pending && obsolete) { invalidated := true.B }
+  when (pending && obsolete) { invalidatedReg.foreach(_ := true.B) }
   when (io.memory.resp.valid && pending && !buffered) {
     data.foreach(_ := io.memory.resp.bits)
     bufferedReg.foreach(_ := speculative && !discard && !io.client.req.fire)
   }
   when (io.client.req.fire || discard) {
-    pending := false.B
-    bufferedReg.foreach(_ := false.B)
-    invalidated := false.B
+    pendingReg.foreach(_ := false.B)
+    bufferedReg.foreach(_ := reuse)
+    when(reuse) { speculativeReg.foreach(_ := false.B) }
+    invalidatedReg.foreach(_ := false.B)
   }
-  when (io.memory.req.fire) {
-    pending := true.B
+  // A newer offer may evict a held speculative response. Never keep its
+  // data with a replacement tag, even if that offer loses arbitration.
+  when (io.memory.req.valid) {
+    if (fixedLatency) { bufferedReg.foreach(_ := false.B) }
     requestedEg := io.memory.req.bits.eg
-    speculativeReg.foreach(_ := usePrefetch)
-    bufferedReg.foreach(_ := false.B)
-    invalidated := false.B
+    speculativeReg.foreach(_ := io.memory.speculative)
   }
+  when (io.memory.req.fire) { pendingReg.foreach(_ := true.B) }
 }
 
 class VrfReadArbiterIO(n: Int)(implicit p: Parameters) extends ArbiterIO(new VectorReadReq, n) {
   val speculative = Input(Vec(n, Bool()))
+  val outSpeculative = Output(Bool())
+  val selected = Output(UInt(n.W)) // primary winner, before downstream ready
 }
 
-class OldestRRArbiter(val n: Int, shareRow: Boolean = false)(implicit p: Parameters) extends Module {
+class VrfReadArbiter(val n: Int, shareRow: Boolean = false)(implicit p: Parameters) extends Module {
   val io = IO(new VrfReadArbiterIO(n))
 
   require(n > 0)
-  val arb = Module(new RRArbiter(new VectorReadReq, n))
+  // Two priority classes, each with circular port order. A persistent demand
+  // advances on every successful service, regardless of new arrivals.
+  val valid = VecInit(io.in.map(_.valid)).asUInt
+  val demands = valid & ~io.speculative.asUInt
+  val afterLast = RegInit(0.U(n.W))
+  def rotate(requests: UInt): UInt = {
+    val suffix = requests & afterLast
+    Mux(suffix.orR, PriorityEncoderOH(suffix), PriorityEncoderOH(requests))
+  }
+  val grant = Mux(demands.orR, rotate(demands), rotate(valid))
+  io.selected := grant
+  io.out.valid := valid.orR
+  io.out.bits := Mux1H(grant, io.in.map(_.bits))
+  io.outSpeculative := !demands.orR
+  io.chosen := OHToUInt(grant)
+  when(io.out.fire) {
+    afterLast := VecInit(io.in.indices.map(i => if (i == 0) false.B else grant(i - 1, 0).orR)).asUInt
+  }
   for (i <- 0 until n) {
-    arb.io.in(i).bits := io.in(i).bits
+    // Only the primary winner advances RR. In the small bank arbiter,
+    // compare the groups in parallel with selection, before the address mux.
+    val served = if (shareRow) {
+      val matches = VecInit(io.in.indices.map(j =>
+        if (i == j) true.B else io.in(i).bits.eg === io.in(j).bits.eg))
+      (grant & matches.asUInt).orR
+    } else grant(i)
+    io.in(i).ready := io.out.ready && served
   }
-
-  val age = RegInit(VecInit.fill(n)(0.U(3.W)))
-  val previousEg = Reg(Vec(n, chiselTypeOf(io.in.head.bits.eg)))
-  val tracked = RegInit(VecInit.fill(n)(false.B))
-  val rank = io.in.indices.map { i =>
-    val same = tracked(i) && previousEg(i) === io.in(i).bits.eg
-    Cat(age(i).andR && same && !io.speculative(i),
-      io.in(i).bits.oldest, io.in(i).bits.lastOperand)
-  }
-  // One balanced maximum covers demand priority and the three rank bits.
-  val bestPriority = ParallelMax(io.in.indices.map { i =>
-    Mux(io.in(i).valid, Cat(!io.speculative(i), rank(i)), 0.U)
-  })
-  for (i <- 0 until n) {
-    val selectedClass = (!bestPriority(3) || !io.speculative(i)) && rank(i) === bestPriority(2, 0)
-    arb.io.in(i).valid := io.in(i).valid && selectedClass
-    // Only the primary winner advances RR. Every client that consumes its row
-    // fires on the external interface and clears its own age below.
-    io.in(i).ready := (if (shareRow) io.out.fire && io.in(i).bits.eg === io.out.bits.eg
-      else arb.io.in(i).ready && selectedClass)
-    when(!io.in(i).valid || io.speculative(i) || io.in(i).fire) {
-      age(i) := 0.U
-      tracked(i) := false.B
-    }.otherwise {
-      tracked(i) := true.B
-      previousEg(i) := io.in(i).bits.eg
-      when(!tracked(i) || previousEg(i) =/= io.in(i).bits.eg) { age(i) := 0.U }
-        .elsewhen(io.out.fire && !age(i).andR) { age(i) := age(i) + 1.U }
-    }
-  }
-  io.out <> arb.io.out
-  io.chosen := arb.io.chosen
 }
 
 class RegisterReadXbar(n: Int, banks: Int)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
@@ -147,10 +198,10 @@ class RegisterReadXbar(n: Int, banks: Int)(implicit p: Parameters) extends CoreM
 
   // Arbitrate independently per physical bank: a stalled request on one bank
   // must not block grants to other banks in the same cycle.
-  val arbs = Seq.fill(banks) { Module(new OldestRRArbiter(n)) }
+  val arbs = Seq.fill(banks) { Module(new VrfReadArbiter(n)) }
   for (i <- 0 until banks) {
     io.out(i).req <> arbs(i).io.out
-    io.out(i).speculative := Mux1H(UIntToOH(arbs(i).io.chosen, n), io.in.map(_.speculative))
+    io.out(i).speculative := arbs(i).io.outSpeculative
   }
 
   val bankOffset = log2Ceil(banks)
@@ -161,14 +212,14 @@ class RegisterReadXbar(n: Int, banks: Int)(implicit p: Parameters) extends CoreM
     for (j <- 0 until banks) {
       arbs(j).io.in(i).valid := io.in(i).req.valid && bank_sel(j)
       arbs(j).io.in(i).bits.eg := io.in(i).req.bits.eg >> bankOffset
-      arbs(j).io.in(i).bits.oldest := io.in(i).req.bits.oldest
       arbs(j).io.in(i).bits.lastOperand := io.in(i).req.bits.lastOperand
       arbs(j).io.speculative(i) := io.in(i).speculative
     }
-    io.in(i).req.ready := Mux1H(bank_sel, arbs.map(_.io.in(i).ready))
-    val responseBank = RegEnable(bank_sel, io.in(i).req.fire)
-    val responsePending = RegNext(io.in(i).req.fire, false.B)
-    io.in(i).resp.valid := responsePending && Mux1H(responseBank, io.out.map(_.resp.valid))
+    // A port competes in only one bank. Record the local winner now and
+    // qualify it with that group's registered bank acceptance on return.
+    io.in(i).req.ready := arbs.map(_.io.in(i).ready).reduce(_ || _)
+    val responseBank = RegNext(VecInit(arbs.map(_.io.selected(i))).asUInt, 0.U)
+    io.in(i).resp.valid := Mux1H(responseBank, io.out.map(_.resp.valid))
     io.in(i).resp.bits := Mux1H(responseBank, io.out.map(_.resp.bits))
   }
 }
@@ -186,6 +237,11 @@ class VrfPortCounters extends Bundle {
   val bufferedUsed = UInt(64.W)
   val discarded = UInt(64.W)
   val demandWait = UInt(64.W)
+}
+
+class CommittedRow(implicit p: Parameters) extends CoreBundle with HasVectorParams {
+  val write = new ByteMaskedVectorWrite(dLen)
+  val load = Bool()
 }
 
 // Logical requests address one dLen-bit element group.
@@ -214,9 +270,10 @@ class RegisterFileIO(
   val llOwners = Option.when(trackWrites)(Input(Vec(llWrites, Valid(UInt(vParams.vatSz.W)))))
   val pendingWrites = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard))))
   val pendingLoads = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorForwardResult))))
+  val committedRows = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new CommittedRow))))
   val writeCommits = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard))))
   val debug = Option.when(vParams.debugVrf)(Output(Vec(egsTotal, UInt(dLen.W))))
-  val prefetch = Input(Vec(prefetchPorts, Valid(new VectorReadReq)))
+  val prefetch = Input(Vec(prefetchPorts, Valid(new VectorReadHint)))
   val e0Read = Input(Vec(scalarPorts, Bool()))
   val bypass = Input(Vec(bypassPorts, Bool()))
   val writeInvalidations = Output(Vec(vParams.vrfBanking, Valid(UInt(log2Ceil(egsTotal).W))))
@@ -242,13 +299,14 @@ class RegisterFile(reads: Seq[Int], maskReads: Seq[Int], pipeWrites: Int, llWrit
                    sramSuffix: String = "evu_vrf", prefetchPorts: Seq[(Int, Int)] = Seq.empty,
                    trackWrites: Boolean = false, scalarPorts: Seq[(Int, Int)] = Seq.empty,
                    readClasses: Seq[Int] = Seq.empty, bypassPorts: Seq[(Int, Int)] = Seq.empty,
-                   unusedReads: Set[(Int, Int)] = Set.empty, unusedMaskReads: Set[(Int, Int)] = Set.empty)
+                   unusedReads: Set[(Int, Int)] = Set.empty, unusedMaskReads: Set[(Int, Int)] = Set.empty,
+                   writePorts: Seq[VrfWritePort] = Seq.empty)
                   (implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
 
   val io = IO(new RegisterFileIO(reads, maskReads, pipeWrites, llWrites, maxDepth,
     prefetchPorts.size, trackWrites, scalarPorts.size, bypassPorts.size))
   val vrf = Module(new AraRegisterFile(reads, maskReads, pipeWrites, llWrites, maxDepth,
-    sramSuffix, trackWrites, scalarPorts.nonEmpty))
+    sramSuffix, trackWrites, scalarPorts.nonEmpty, writePorts))
   io.pipe_write_reqs <> vrf.io.pipe_write_reqs
   io.writeProbe.foreach(_ := vrf.io.writeProbe.get)
   io.pipe_writes <> vrf.io.pipe_writes
@@ -256,6 +314,7 @@ class RegisterFile(reads: Seq[Int], maskReads: Seq[Int], pipeWrites: Int, llWrit
   io.llOwners.foreach(vrf.io.llOwners.get := _)
   io.pendingWrites.foreach(_ := vrf.io.pendingWrites.get)
   io.pendingLoads.foreach(_ := vrf.io.pendingLoads.get)
+  io.committedRows.foreach(_ := vrf.io.committedRows.get)
   io.writeCommits.foreach(_ := vrf.io.writeCommits.get)
   io.writeInvalidations := vrf.io.writeInvalidations
   io.debug.foreach(_ := vrf.io.debug.get)
@@ -266,7 +325,8 @@ class RegisterFile(reads: Seq[Int], maskReads: Seq[Int], pipeWrites: Int, llWrit
   io.portCounters.foreach(c => c := 0.U.asTypeOf(c)) // Ports statically removed below report zero.
   private def collect(client: VectorReadIO, memory: SramReadIO, portIndex: Int, portName: String, prefetchIndex: Int = -1,
       scalarIndex: Int = -1, bypassIndex: Int = -1, rs1Port: Int = -1): Unit = {
-    val collector = Module(new RegisterReadCollector(vParams.vrfBanking, hasPrefetch = prefetchIndex >= 0))
+    val collector = Module(new RegisterReadCollector(vParams.vrfBanking,
+      hasPrefetch = prefetchIndex >= 0, fixedLatency = true))
     collectors += collector
     val scalarHit = WireInit(false.B)
     val scalarData = WireInit(0.U(32.W))
@@ -380,7 +440,7 @@ class RegisterFile(reads: Seq[Int], maskReads: Seq[Int], pipeWrites: Int, llWrit
   }.map(_._1)
   require(readClasses.isEmpty || activeReadClasses.size == collectors.size)
   if (vParams.diagnosticCounters) {
-    val classes = if (readClasses.isEmpty) Seq.fill(collectors.size)(4) else activeReadClasses
+    val classes = if (readClasses.isEmpty) Seq.fill(collectors.size)(EvuReadClass.other) else activeReadClasses
     for ((name, k) <- EvuReadClass.names.zipWithIndex) {
       val selected = collectors.zip(classes).collect { case (c, id) if id == k => c }
       val stat = io.perf.byRead(k)
@@ -418,6 +478,7 @@ class SramRegisterFileIO(
   val llOwners = Option.when(trackWrites)(Input(Vec(llWrites, Valid(UInt(vParams.vatSz.W)))))
   val pendingWrites = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard))))
   val pendingLoads = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorForwardResult))))
+  val committedRows = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new CommittedRow))))
   val writeCommits = Option.when(trackWrites)(Output(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard))))
   val debug = Option.when(vParams.debugVrf)(Output(Vec(egsTotal, UInt(dLen.W))))
   val perf = Output(new VrfPerf)
@@ -426,6 +487,65 @@ class SramRegisterFileIO(
   val diagnosticWrites = Output(Vec(vParams.vrfBanking, Bool()))
   val writeInvalidations = Output(Vec(vParams.vrfBanking, Valid(UInt(log2Ceil(egsTotal).W))))
   val e0Values = Option.when(scalarForwarding)(Output(Vec(32, Valid(UInt(32.W)))))
+}
+
+// Contexts of one execution unit share its single issue grant. They cannot
+// collide with each other on this edge, even if both claim the same bank.
+case class VrfWritePort(unit: Int, slots: Set[Int])
+
+// All banks use the same order: ready retries, then oldest, then port index.
+// Neither a same-cycle operand return nor a forwarding hit feeds this grant.
+private[backend] class VrfWriteScheduler(plan: Seq[VrfWritePort], maxDepth: Int, observe: Boolean)
+    (implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
+  private val legal = plan.map(_.slots)
+  private val ports = legal.size
+  require(legal.flatten.forall(d => d >= 0 && d < maxDepth))
+  val reqs = IO(Vec(ports, Flipped(new VectorPipeWriteReqIO(maxDepth))))
+  for (unit <- plan.map(_.unit).distinct) {
+    val members = plan.indices.filter(i => plan(i).unit == unit)
+    if (members.size > 1) {
+      assert(PopCount(members.map(i => reqs(i).fire)) <= 1.U, "Multiple issues on one execution unit")
+    }
+  }
+  val probe = Option.when(observe)(IO(Output(Vec(ports, Bool()))))
+  private val slots = reqs.zip(legal).map { case (r, depths) =>
+    val mask = depths.foldLeft(BigInt(0))(_.setBit(_)).U(maxDepth.W)
+    val decoded = UIntToOH(r.pipe_depth, maxDepth)
+    when(r.request) { assert((decoded & mask).orR, "Unexpected VRF write slot") }
+    if (depths.size <= 1) mask else decoded & mask
+  }
+  private val requests = VecInit(reqs.map(_.request)).asUInt
+  private val reserved = Seq.tabulate(vParams.vrfBanking) { bank =>
+    val tracker = RegInit(0.U(maxDepth.W))
+    // Reservations from earlier cycles can collide even for disjoint depths.
+    val allocs = reqs.zip(slots).map { case (r, depth) =>
+      Mux(r.fire && r.request && r.bank_sel(bank), depth, 0.U)
+    }.reduce(_ | _)
+    when (tracker.orR || allocs.orR) { tracker := (tracker | allocs) >> 1 }
+    tracker
+  }
+  for ((r, i) <- reqs.zipWithIndex) {
+    def freeAt(slot: UInt, depths: Set[Int]): Bool = {
+      val occupied = reserved.zipWithIndex.map { case (tracker, b) =>
+        r.bank_sel(b) && (slot & tracker).orR
+      }.reduce(_ || _)
+      // Same-cycle requests need arbitration only if their return slots overlap.
+      // A higher rank blocks even when it cannot fire on another bank.
+      val ahead = VecInit(reqs.zipWithIndex.map { case (other, j) =>
+        if (plan(i).unit == plan(j).unit || depths.intersect(legal(j)).isEmpty) false.B else {
+          val rank = Cat(r.retry, r.oldest)
+          val otherRank = Cat(other.retry, other.oldest)
+          val higher = if (j < i) otherRank >= rank else otherRank > rank
+          higher && (r.bank_sel & other.bank_sel).orR && (slot & slots(j)).orR
+        }
+      }).asUInt
+      !occupied && !(ahead & requests).orR
+    }
+    r.available := !r.request || freeAt(slots(i), legal(i))
+    when(r.fire) { assert(r.request && r.available, "VRF write issued without a bank grant") }
+    // Diagnostics also query a hypothetical slot without making a request.
+    probe.foreach(_(i) := freeAt(UIntToOH(r.pipe_depth, maxDepth), (0 until maxDepth).toSet))
+  }
 }
 
 // Each element group spans 64-bit lanes; bank count comes from the VRF configuration.
@@ -437,7 +557,8 @@ class AraRegisterFile(
     maxDepth: Int,
     sramSuffix: String = "evu_vrf",
     trackWrites: Boolean = false,
-    scalarForwarding: Boolean = false
+    scalarForwarding: Boolean = false,
+    writePorts: Seq[VrfWritePort] = Seq.empty
 )(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
 
   private val sliceBits = 64
@@ -455,7 +576,7 @@ class AraRegisterFile(
   val io = IO(new SramRegisterFileIO(reads, maskReads, pipeWrites, llWrites, maxDepth,
     trackWrites, scalarForwarding))
   private val scalarResults = Option.when(scalarForwarding) {
-    Module(new ScalarResultForwarding(32, banksPerLane))
+    Module(new ScalarResultForwarding(32, banksPerLane, r => vrfBank(r << log2Ceil(egsPerVReg))))
   }
   io.e0Values.foreach(_ := scalarResults.get.io.values)
 
@@ -540,40 +661,18 @@ class AraRegisterFile(
   }
 
   // Reserve each physical bank's future write cycles before issuing pipe operations.
-  val reqStalls = WireInit(VecInit.fill(pipeWrites)(false.B))
-  io.writeProbe.foreach(_.foreach(_ := true.B))
-  for (i <- 0 until pipeWrites) {
-    io.pipe_write_reqs(i).available := !reqStalls(i)
-  }
-  for (bank <- 0 until banksPerLane) {
-    val scheduler = Module(new PipeScheduler(pipeWrites * 2, maxDepth, vParams.diagnosticCounters))
-    for (j <- 0 until pipeWrites) {
-      val req = io.pipe_write_reqs(j)
-      io.writeProbe.foreach { probe =>
-        val slots = scheduler.wouldGrant.get
-        when(req.bank_sel(bank) && !Mux(req.oldest, slots(j), slots(j + pipeWrites))) { probe(j) := false.B }
-      }
-      scheduler.io.reqs(j).request := req.request && req.bank_sel(bank) && req.oldest
-      scheduler.io.reqs(j).depth := req.pipe_depth
-      scheduler.io.reqs(j).fire := req.fire
-      when (scheduler.io.reqs(j).request && !scheduler.io.reqs(j).available) {
-        reqStalls(j) := true.B
-      }
-
-      scheduler.io.reqs(j + pipeWrites).request := req.request && req.bank_sel(bank) && !req.oldest
-      scheduler.io.reqs(j + pipeWrites).depth := req.pipe_depth
-      scheduler.io.reqs(j + pipeWrites).fire := req.fire
-      when (scheduler.io.reqs(j + pipeWrites).request && !scheduler.io.reqs(j + pipeWrites).available) {
-        reqStalls(j) := true.B
-      }
-    }
-  }
+  private val plan = if (writePorts.nonEmpty) writePorts else
+    Seq.tabulate(pipeWrites)(i => VrfWritePort(i, (0 until maxDepth).toSet))
+  require(plan.size == pipeWrites)
+  private val writeScheduler = Module(new VrfWriteScheduler(plan, maxDepth, vParams.diagnosticCounters))
+  writeScheduler.reqs <> io.pipe_write_reqs
+  io.writeProbe.foreach(_ := writeScheduler.probe.get)
 
   // One read grant accesses all 64-bit lanes in parallel.
   // The per-bank arbiters below keep independent banks busy concurrently;
-  // demand/age/final-operand priority and equal-EG sharing are local to a bank.
+  // demand priority and equal-EG sharing are local to a bank.
   for (bank <- 0 until banksPerLane) {
-    val readArb = Module(new OldestRRArbiter(requesterCount, shareRow = true))
+    val readArb = Module(new VrfReadArbiter(requesterCount, shareRow = true))
     val readPorts = allXbars.map(_(bank))
     val readReqs = readPorts.map(_.req)
     for ((port, i) <- readPorts.zipWithIndex) {
@@ -616,7 +715,7 @@ class AraRegisterFile(
     val writeEg = Mux(hasPipeWrite, pipeEg(bank), llPending(bank).eg)
     // A bank accepts a read or a write per cycle; writes block all reads.
     readArb.io.out.ready := !hasWrite && !reset.asBool
-    val selectedPrefetch = Mux1H(UIntToOH(readArb.io.chosen, requesterCount), readPorts.map(_.speculative))
+    val selectedPrefetch = readArb.io.outSpeculative
     val waitingDemand = readPorts.map(port => port.req.valid && !port.speculative &&
       port.req.bits.eg =/= readArb.io.out.bits.eg).reduce(_ || _)
     val waitingPrefetch = readPorts.map(port => port.req.valid && port.speculative &&
@@ -640,8 +739,26 @@ class AraRegisterFile(
     val writeValid = hasWrite && !reset.asBool
     // Saturn retains a bit-mask interface; the exposed EVU subset writes whole bytes.
     val byteMask = VecInit(writeBits.mask.asBools.grouped(8).map(_.reduce(_ && _)).toSeq).asUInt
-    io.writeInvalidations(bank).valid := writeValid && byteMask.orR
+    // A write owns the bank even with an empty mask. Conservatively drop a
+    // cached copy of this EG in that case too. This keeps late FU byte enables
+    // off the collectors' ready paths. The SRAM still uses the exact mask.
+    io.writeInvalidations(bank).valid := writeValid
     io.writeInvalidations(bank).bits := writeBits.eg
+    // One entry per physical bank. Every write replaces the previous entry,
+    // including partial writes. Never combine bytes from different versions.
+    io.committedRows.foreach { rows =>
+      val row = Reg(new CommittedRow)
+      val valid = RegInit(false.B)
+      when(writeValid) {
+        valid := byteMask.orR
+        row.write.eg := writeBits.eg
+        row.write.data := writeBits.data
+        row.write.byteMask := byteMask
+        row.load := hasLlWrite && llIsLoad.get(bank)
+      }
+      rows(bank).valid := valid && !reset.asBool && !(hasWrite && writeEg === row.write.eg)
+      rows(bank).bits := row
+    }
     when (writeValid) {
       assert(writeBits.mask === FillInterleaved(8, byteMask),
         "EVU VRF requires whole-byte write masks; partial-bit writes need an upstream merge")

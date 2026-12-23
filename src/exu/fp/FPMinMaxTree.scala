@@ -9,13 +9,15 @@ object FP32MinMax {
     val firstNaN = first(30, 23).andR && first(22, 0).orR
     val secondNaN = second(30, 23).andR && second(22, 0).orR
     val invalid = (firstNaN && !first(22)) || (secondNaN && !second(22))
-    val less = Mux(first(31) =/= second(31), first(31),
-      Mux(first(31), first(30, 0) > second(30, 0), first(30, 0) < second(30, 0)))
-    val zeroSign = Mux(minimum, first(31) || second(31), first(31) && second(31))
-    val numeric = Mux(!first(30, 0).orR && !second(30, 0).orR,
-      Cat(zeroSign, 0.U(31.W)), Mux(Mux(minimum, less, !less), first, second))
-    val result = Mux(firstNaN && secondNaN, "h7fc00000".U,
-      Mux(firstNaN, second, Mux(secondNaN, first, numeric)))
+    // Sign alone orders opposite signs, including -0 before +0. Compare
+    // magnitudes once; equal magnitudes with equal signs are identical.
+    val sameSign = first(31) === second(31)
+    val smallerMagnitude = first(30, 0) < second(30, 0)
+    val preferFirst = (first(31) === minimum) ^ (sameSign && smallerMagnitude)
+    val result = Mux1H(Seq(
+      (!firstNaN && (secondNaN || preferFirst)) -> first,
+      (!secondNaN && (firstNaN || !preferFirst)) -> second,
+      (firstNaN && secondNaN) -> "h7fc00000".U(32.W)))
     (result, invalid)
   }
 }

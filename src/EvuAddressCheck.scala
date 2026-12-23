@@ -159,7 +159,9 @@ class EvuAddressCheck(p: EvuParams) extends Module {
     val checked = pending.io.deq.bits
     val index = checked.vaddr(63, 12) - job.base(63, 12)
     val slot = index(log2Ceil(p.translationPages) - 1, 0)
-    val changed = mapped(slot) && result.pageMap.ppn(slot) =/= answer.paddr(63, 12)
+    // A faulting translation need not return a valid physical address.
+    val changed = answer.fault === EvuAddressFault.None && mapped(slot) &&
+      result.pageMap.ppn(slot) =/= answer.paddr(63, 12)
     when(!failed && (answer.fault =/= EvuAddressFault.None || changed)) {
       responseFailed := true.B
       updatedResult.fault := Mux(changed, EvuAddressFault.Access, answer.fault)
@@ -187,38 +189,6 @@ class EvuAddressCheck(p: EvuParams) extends Module {
     issuedAll := false.B
     failed := false.B
   }
-}
-
-/** Mirror only commands already accepted after scalar retirement. The core
-  * waits for EVU drain before using this state for memory preflight.
-  */
-class EvuMemoryConfig(p: EvuParams) extends Module {
-  val io = IO(new Bundle {
-    val accepted = Flipped(Valid(new EvuCoreCommand(p)))
-    val command = Input(new EvuCoreCommand(p))
-    val length = Output(UInt(32.W))
-    val alignment = Output(UInt(3.W))
-    val illegal = Output(Bool())
-  })
-  val configured = RegInit(false.B)
-  val vl = RegInit(0.U(log2Ceil(p.vlenBits + 1).W))
-  val sew = RegInit(2.U(3.W))
-  val vill = RegInit(false.B)
-  val accepted = io.accepted.bits
-  val f7 = accepted.instr(31, 25)
-  when(io.accepted.valid && (f7 === EvuIsa.setvli || f7 === EvuIsa.setvl)) {
-    val (newVl, newSew, illegal) = EvuVtype.configure(p, accepted.vl, accepted.aux)
-    configured := true.B
-    vl := Mux(accepted.config.valid, accepted.config.vl, newVl)
-    sew := Mux(accepted.config.valid, accepted.config.vtype(5, 3), newSew)
-    vill := Mux(accepted.config.valid, accepted.config.vill, illegal)
-  }
-  val commandF7 = io.command.instr(31, 25)
-  val memory = EvuIsa.isLoad(commandF7) || EvuIsa.isStore(commandF7)
-  io.alignment := Mux(memory, Mux(configured, sew, io.command.instr(14, 12)), 2.U)
-  io.length := Mux(EvuIsa.isElementZero(commandF7), Mux(configured && vl === 0.U, 0.U, 4.U),
-    Mux(memory && configured, vl << sew, io.command.length))
-  io.illegal := configured && vill
 }
 
 /** Lookup after cache-line splitting: each request belongs to one 4 KiB page. */

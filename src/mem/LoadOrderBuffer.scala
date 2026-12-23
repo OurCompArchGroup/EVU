@@ -7,18 +7,6 @@ import freechips.rocketchip.tile._
 import freechips.rocketchip.util._
 import xiangshan.evu.common._
 
-object AgePriorityEncoder
-{
-  def apply(in: Seq[Bool], head: UInt): UInt = {
-    val n = in.size
-    val width = log2Ceil(in.size)
-    val n_padded = 1 << width
-    val temp_vec = (0 until n_padded).map(i => if (i < n) in(i) && i.U >= head else false.B) ++ in
-    val idx = PriorityEncoder(temp_vec)
-    idx(width-1, 0) //discard msb
-  }
-}
-
 class LoadOrderBuffer(nEntries: Int, nRobEntries: Int)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   require(nEntries > 0 && nRobEntries > 0, "LOAD queues must have positive depths")
 
@@ -31,8 +19,6 @@ class LoadOrderBuffer(nEntries: Int, nRobEntries: Int)(implicit p: Parameters) e
       val tag = UInt(tagBits.W)
     }))
 
-    val replay_liq_id = Output(UInt(log2Ceil(vParams.vliqEntries).W))
-    val replay = Decoupled(new MemRequest(mLenB, dmemTagBits))
     val deq = Decoupled(new IFQEntry)
     val deq_data = Output(UInt(mLen.W))
     val busy = Output(Bool())
@@ -92,11 +78,6 @@ class LoadOrderBuffer(nEntries: Int, nRobEntries: Int)(implicit p: Parameters) e
     deq_ptr.inc()
     valids(deq_ptr.value) := false.B
   }
-
-  // Reserved data slots accept every response without replay.
-  io.replay_liq_id := 0.U
-  io.replay.valid := false.B
-  io.replay.bits := DontCare
 
   when (io.reserve.fire =/= io.deq.fire) {
     maybe_full := io.reserve.fire

@@ -15,6 +15,9 @@ object EvuBlock {
   def amax(f3: UInt, f6: UInt): Bool = f3 === VectorConsts.OPIVV && f6 === 0x3e.U
   def pack(f3: UInt, f6: UInt): Bool = f3 === VectorConsts.OPIVV && f6 === 0x3f.U
   def packSlot(descriptor: UInt): UInt = descriptor(13, 11)
+  def packSourceIndex(descriptor: UInt): UInt = descriptor(6, 5) << 4
+  def supportsPack(insns: Seq[VectorInstruction]): Boolean = insns.exists(i =>
+    i.props.contains(F3(VectorConsts.OPIVV)) && i.props.contains(F6(0x3f.U(6.W))))
   def encode(c: EvuCommand): UInt = Cat(Mux(c.opcode === Pack, 0x3f.U(6.W), 0x3e.U(6.W)),
     true.B, c.vs2, Mux(c.opcode === Pack, c.base(4,0), c.vs1), VectorConsts.OPIVV, c.vd, VectorConsts.opcVector)
   def instruction(isPack: Boolean): VectorInstruction = new VectorInstruction {

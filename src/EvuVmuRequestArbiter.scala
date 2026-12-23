@@ -24,7 +24,7 @@ class EvuVmuRequestArbiter extends Module {
 }
 
 /** Finish RMW Puts promptly, with at most two priority grants while ordinary
-  * requests wait. Separate index arbiters retain fairness within each class.
+  * requests wait. Keep the winning row one-hot through the line data mux.
   */
 class EvuVmuLineArbiter(p: EvuParams) extends Module {
   private val n = p.maxMemOutstanding
@@ -35,23 +35,24 @@ class EvuVmuLineArbiter(p: EvuParams) extends Module {
     val chosen = Output(UInt(log2Ceil(n).W))
     val flush = Input(Bool())
   })
-  val urgent = Module(new RRArbiter(UInt(log2Ceil(n).W), n))
-  val regular = Module(new RRArbiter(UInt(log2Ceil(n).W), n))
+  val urgent = Module(new RRArbiter(UInt(n.W), n))
+  val regular = Module(new RRArbiter(UInt(n.W), n))
   for (i <- 0 until n) {
     urgent.io.in(i).valid := io.in(i).valid && io.prepared(i) && !io.flush
     regular.io.in(i).valid := io.in(i).valid && !io.prepared(i) && !io.flush
-    urgent.io.in(i).bits := i.U
-    regular.io.in(i).bits := i.U
+    urgent.io.in(i).bits := (BigInt(1) << i).U
+    regular.io.in(i).bits := (BigInt(1) << i).U
   }
   val streak = RegInit(0.U(2.W))
   val chooseUrgent = urgent.io.out.valid && (!regular.io.out.valid || streak < 2.U)
-  io.chosen := Mux(chooseUrgent, urgent.io.out.bits, regular.io.out.bits)
-  io.out.valid := Mux(chooseUrgent, urgent.io.out.valid, regular.io.out.valid)
-  io.out.bits := Mux1H(UIntToOH(io.chosen, n), io.in.map(_.bits))
+  val selected = Mux(chooseUrgent, urgent.io.out.bits, regular.io.out.bits)
+  io.chosen := OHToUInt(selected)
+  io.out.valid := urgent.io.out.valid || regular.io.out.valid
+  io.out.bits := Mux1H(selected, io.in.map(_.bits))
   urgent.io.out.ready := io.out.ready && chooseUrgent
   regular.io.out.ready := io.out.ready && !chooseUrgent
   for (i <- 0 until n) {
-    io.in(i).ready := io.out.ready && io.out.valid && io.chosen === i.U
+    io.in(i).ready := io.out.fire && selected(i)
   }
   when(io.out.fire && chooseUrgent) {
     assert(io.out.bits.write && io.out.bits.fullLineData, "Prepared RMW request must be a preserved-line Put")

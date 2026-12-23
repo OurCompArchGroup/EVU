@@ -1,11 +1,11 @@
 package xiangshan.evu.area
 
 import circt.stage.ChiselStage
+import xiangshan.evu.backend.ExecuteContextLayout
 import freechips.rocketchip.diplomacy.{DisableMonitors, LazyModule}
 import org.chipsalliance.cde.config.Parameters
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
-import xiangshan.evu.EvuParams
 
 /** Explicit server-side RTL export. Unit tests use emitCHIRRTL only. */
 object EvuAreaMain {
@@ -19,16 +19,18 @@ object EvuAreaMain {
     var target = "build/evu-area/rtl"
     var keepPerf = false
     var addressBits = 48
+    var packed = false
     var remaining = args.toList
     while (remaining.nonEmpty) {
       remaining match {
+        case "--packed" :: tail => packed = true; remaining = tail
         case "--target-dir" :: value :: tail => target = value; remaining = tail
         case "--keep-perf" :: tail => keepPerf = true; remaining = tail
         case "--address-bits" :: value :: tail => addressBits = value.toInt; remaining = tail
         case _ => throw new IllegalArgumentException(s"Unknown or incomplete area option: ${remaining.head}")
       }
     }
-    val ep = EvuParams(enable = true, enableDifftest = false)
+    val ep = EvuSynthesisConfig.parameters(packed)
     val output = Paths.get(target).toAbsolutePath.normalize
     Files.createDirectories(output)
     implicit val p: Parameters = parameters
@@ -41,6 +43,7 @@ object EvuAreaMain {
         "--lowering-options=disallowLocalVariables,disallowPortDeclSharing,locationInfoStyle=none"))
     val manifest = s"""{
       |  "top": "EvuAreaTop", "pure_vector": true,
+      |  "matrix_operand_formats": ${ep.matrixOperandFormats}, "packed_e4m3_product": ${ep.packedE4M3Product},
       |  "keep_perf": $keepPerf, "difftest": false, "debug_vrf": false,
       |  "address_bits": $addressBits, "vlen_bits": ${ep.vlenBits}, "dlen_bits": ${ep.dlenBits},
       |  "mlen_bits": ${ep.mlenBits}, "lanes": ${ep.lanes}, "banks_per_lane": ${ep.vrfBanks},
@@ -49,13 +52,13 @@ object EvuAreaMain {
       |  "vrf_bits": ${ep.vectorRegs * ep.vlenBits}, "vrf_ports": "1RW",
       |  "command_depth": ${ep.commandDepth}, "unified_commands": true, "completion_fifo_depth": 0,
       |  "reduction_contexts": ${ep.reductionContexts},
-      |  "fma_ordinary_contexts": ${ep.fmaOrdinaryContexts},
-      |  "int_ordinary_contexts": ${if (ep.splitFpIssue) 2 else 1},
+      |  "fma_ordinary_contexts": ${ExecuteContextLayout.forPath("fp_fma", ep).ordinary},
+      |  "int_ordinary_contexts": ${ExecuteContextLayout.forPath("int", ep).ordinary},
       |  "reduction_owner_lookahead": true, "oldest_completion": true,
       |  "fp32_div_lanes": ${if (ep.parallelFp32Div) ep.dlenBits / 32 else 1},
       |  "eg_chaining": ${ep.egChaining}, "vmu_line_coalescing": ${ep.vmuLineCoalescing},
       |  "split_fp_issue": ${ep.splitFpIssue}, "scalar_instructions": ${ep.scalarInstructions},
-      |  "interleave_reductions": ${ep.interleaveReductions}, "cdc": false,
+      |  "interleave_reductions": ${ExecuteContextLayout.forPath("fp_fma", ep).dedicated}, "cdc": false,
       |  "sram_area": "NOT_INCLUDED_PENDING_MACRO", "scope": "EVU_ONLY_NOT_SOC_INCREMENT"
       |}
       |""".stripMargin

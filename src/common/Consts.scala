@@ -90,19 +90,8 @@ object OPFFunct6 extends ChiselEnum {
 
 trait HasVectorConsts {
   def mopUnit      = 0.U(2.W)
-  def mopUnordered = 1.U(2.W)
   def mopStrided   = 2.U(2.W)
-  def mopOrdered   = 3.U(2.W)
-
-  def lumopUnit  = "b00000".U
   def lumopWhole = "b01000".U
-  def lumopMask  = "b01011".U
-  def lumopFF    = "b10000".U
-
-
-  def sumopUnit  = "b00000".U
-  def sumopWhole = "b01000".U
-  def sumopMask  = "b01011".U
 
   def opcLoad   = "b0000111".U(7.W)
   def opcStore  = "b0100111".U(7.W)
@@ -115,7 +104,6 @@ trait HasVectorConsts {
   def OPIVX = "b100".U(3.W)
   def OPFVF = "b101".U(3.W)
   def OPMVX = "b110".U(3.W)
-  def OPCFG = "b111".U(3.W)
 
   def X = BitPat("b?")
   def N = BitPat("b0")

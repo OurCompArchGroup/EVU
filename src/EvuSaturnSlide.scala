@@ -6,14 +6,14 @@ import xiangshan.evu.common.{OPIFunct6, VectorConsts}
 
 object EvuSaturnSlide {
   def validGroups(op: UInt, dest: UInt, source: UInt, lmul: UInt): Bool = {
-    val count = Mux(lmul(2), 1.U(5.W), (1.U(5.W) << lmul(1, 0))(4, 0))
-    def aligned(reg: UInt): Bool = (reg & (count - 1.U)) === 0.U && (reg +& count) <= 32.U
-    val overlap = dest < (source +& count) && source < (dest +& count)
-    lmul =/= 4.U && aligned(dest) && aligned(source) && (op =/= EvuOpcode.SlideUp || !overlap)
+    val count = EvuRvvMath.registers(lmul)
+    // Equal-size aligned groups overlap only when their bases coincide.
+    lmul =/= 4.U && EvuRvvMath.alignedGroup(dest, count) && EvuRvvMath.alignedGroup(source, count) &&
+      (op =/= EvuOpcode.SlideUp || dest =/= source)
   }
 
   def encode(cmd: EvuCommand): UInt = Cat(
-    Mux(cmd.opcode === EvuOpcode.SlideUp, OPIFunct6.slideup.asUInt, OPIFunct6.slidedown.asUInt),
+    Mux(cmd.opcode === EvuOpcode.SlideUp, OPIFunct6.slideup.litValue.U(6.W), OPIFunct6.slidedown.litValue.U(6.W)),
     Mux(cmd.aux(1), cmd.aux(0), true.B),
     cmd.vs2, cmd.vs1, VectorConsts.OPIVX, cmd.vd, VectorConsts.opcVector
   )

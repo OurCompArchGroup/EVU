@@ -14,8 +14,16 @@ class CompletionSelector(tagBits: Int) extends Module {
   })
   val locked = RegInit(false.B)
   val held = Reg(UInt(tagBits.W))
-  val afterTail = io.pending & (~0.U(entries.W) << io.tail)(entries - 1, 0)
-  val chosen = Mux(afterTail.orR, PriorityEncoder(afterTail), PriorityEncoder(io.pending))
+  // Search [tail, end] and the wraparound fallback in parallel. Resolve
+  // priority with prefix reductions instead of a chain of binary tag muxes.
+  private def first(mask: UInt): UInt = {
+    val winner = VecInit.tabulate(entries) { i =>
+      if (i == 0) mask(0) else mask(i) && !mask(i - 1, 0).orR
+    }
+    OHToUInt(winner.asUInt)
+  }
+  val afterTail = VecInit.tabulate(entries)(i => io.pending(i) && io.tail <= i.U).asUInt
+  val chosen = Mux(afterTail.orR, first(afterTail), first(io.pending))
   io.out.valid := io.pending.orR && !io.flush
   io.out.bits := Mux(locked, held, chosen)
   when(io.out.valid && !io.out.ready && !locked) {

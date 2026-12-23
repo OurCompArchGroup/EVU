@@ -253,7 +253,8 @@ class EvuAddressCheckSpec extends AnyFlatSpec with ChiselScalatestTester with Ma
       dut.clock.step(8)
       for (index <- 0 until 8) {
         dut.io.lookup.resp.valid.poke(true.B)
-        dut.io.lookup.resp.bits.paddr.poke((BigInt("80000000", 16) + index * 64).U)
+        // A faulting response on an already mapped page can carry garbage PPN.
+        dut.io.lookup.resp.bits.paddr.poke((if (index == 1) BigInt(0) else BigInt("80000000", 16) + index * 64).U)
         dut.io.lookup.resp.bits.fault.poke(if (index == 1) EvuAddressFault.Page else
           if (index >= 2) EvuAddressFault.Access else EvuAddressFault.None)
         dut.io.range.resp.valid.expect((index == 7).B)

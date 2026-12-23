@@ -104,9 +104,7 @@ class VFREC7(implicit p: Parameters) extends FPUModule()(p) {
       val lookup = VecInit(table.map(_.U(7.W)))(idx)
       val default_out_sig = Mux1H(eew_sel, fTypes.map(f => lookup << (f.sig - 1 - 7)))
       val biases = fTypes.map(f => (1 << (f.exp - 1)) - 1)
-      val default_out_exp = Mux1H(eew_sel, fTypes.zip(biases).map { case (f, b) =>
-        (2 * b).U + ~norm_exp
-      })
+      val default_out_exp = Mux1H(eew_sel, biases.map(b => (2 * b).U + ~norm_exp))
 
       val out_sig = WireInit(default_out_sig)
       val out_exp = WireInit(default_out_exp)
@@ -249,21 +247,80 @@ case object SIMDFPDivSqrtFactory extends FunctionalUnitFactory {
   def generate(implicit p: Parameters) = new FPDivSqrt(parallelFp32 = true)
 }
 
+/** Round a HardFloat quotient/root directly to its original IEEE format. The
+  * leading bit is in one of the top two positions; bit zero includes sticky.
+  * Align once, then round in the final precision, including subnormals.
+  */
+private[exu] class DivRoundIEEE(ft: FType) extends Module {
+  require(ft == FType.H || ft == FType.S)
+  override def desiredName = s"DivRoundF${ft.ieeeWidth}"
+  private val top = ft.sig + 2
+  private val minNormal = (1 << (ft.exp - 1)) + 2 // Recoded exponent of IEEE exponent 1
+  private val maxExp = (1 << ft.exp) - 1
+  private val limit = minNormal + maxExp - 1
+  private val infinity = BigInt(maxExp) << (ft.sig - 1)
+  private val quietNaN = infinity | (BigInt(1) << (ft.sig - 2))
+  val io = IO(new Bundle {
+    val fire = Input(Bool())
+    val raw = Input(new hardfloat.RawFloat(ft.exp, top))
+    val invalid = Input(Bool())
+    val divideByZero = Input(Bool())
+    val rm = Input(UInt(3.W))
+    val data = Output(UInt(ft.ieeeWidth.W))
+    val flags = Output(UInt(5.W))
+  })
+  import hardfloat.consts._
+  val x = io.raw
+  val high = x.sig(top)
+  val normal = x.sExp >= minNormal.S || (x.sExp === (minNormal - 1).S && high)
+  val shift = Mux(normal, high.asUInt, Mux(x.sExp <= (minNormal - top).S, top.U,
+    (minNormal.U - x.sExp.asUInt)(log2Ceil(top + 1) - 1, 0)))
+  val aligned = x.sig >> shift
+  val extra = x.sig(0) || (high && x.sig(1)) || (1 to top).map { bit =>
+    x.sig(bit) && x.sExp <= (minNormal - bit).S
+  }.reduce(_ || _)
+  val near = io.rm === round_near_even || io.rm === round_near_maxMag
+  val away = Mux(x.sign, io.rm === round_min, io.rm === round_max)
+  val unboundedUp = (near && Mux(high, x.sig(2), x.sig(1))) ||
+    (away && ((high && x.sig(2)) || x.sig(1, 0).orR))
+  def save[T <: Data](value: T): T = RegEnable(value, io.fire)
+  val fraction = save(aligned(ft.sig, 2))
+  val guard = save(aligned(1))
+  val sticky = save(extra)
+  val exponent = save(Mux(normal, x.sExp.asUInt(ft.exp - 1, 0) - (minNormal - 1).U + high, 0.U(ft.exp.W)))
+  val outOfRange = save(x.sExp >= limit.S || (x.sExp === (limit - 1).S && high))
+  val tiny = save(!normal)
+  val nearEven = save(io.rm === round_near_even)
+  val nearMax = save(io.rm === round_near_maxMag)
+  val up = save(away)
+  val odd = save(io.rm === round_odd)
+  val beforeClampUp = save(unboundedUp)
+  val sign = save(x.sign)
+  val nan = save(io.invalid || x.isNaN)
+  val inf = save(io.divideByZero || x.isInf)
+  val zero = save(x.isZero)
+  val finite = !nan && !inf && !zero
+  val lost = guard || sticky
+  val increment = (guard && (nearMax || (nearEven && (sticky || fraction(0))))) || (up && lost)
+  val carry = fraction.andR && increment
+  val rounded = Mux(increment, fraction + 1.U, fraction | (odd && lost))
+  val overflow = finite && (outOfRange || (exponent === (maxExp - 1).U && carry))
+  // Tininess after rounding uses the precision-rounded, unbounded exponent.
+  // A carry into minNormal from subnormal rounding alone does not suffice.
+  val underflow = finite && tiny && lost && !(carry && guard && beforeClampUp)
+  val magnitude = Cat(Mux(carry, exponent + 1.U, exponent), rounded)
+  val overflowMag = Mux(nearEven || nearMax || up, infinity.U, (infinity - 1).U)
+  io.data := Mux(nan, quietNaN.U, Cat(sign, Mux(inf, infinity.U,
+    Mux(zero, 0.U, Mux(overflow, overflowMag, magnitude)))))
+  io.flags := Cat(save(io.invalid), save(io.divideByZero), overflow, underflow, overflow || (finite && lost))
+}
+
 class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
     extends IterativeFunctionalUnit()(p) with HasFPUParameters {
   val supported_insns = if (parallelFp32) SIMDFPDivSqrtFactory.insns else FPDivSqrtFactory.insns
   io.set_vxsat := false.B
 
   val fTypes = if (parallelFp32) Seq(FType.H) else Seq(FType.S, FType.H)
-
-  val divSqrts = fTypes.map { ft =>
-    Module(new hardfloat.DivSqrtRecFN_small(ft.exp, ft.sig, 0))
-  }
-
-  val accept_inst = new VectorDecoder(
-    io.iss.op,
-    supported_insns,
-    Seq(FPSwapVdV2))
 
   val ctrl = new VectorDecoder(
     op,
@@ -275,18 +332,32 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
   val rvs2_bits = op.rvs2_elem
   val rvs1_bits = op.rvs1_elem
 
-  divSqrts.foreach { f =>
-    f.io.detectTininess := hardfloat.consts.tininess_afterRounding
-    f.io.roundingMode := op.frm
-    f.io.sqrtOp := !div_op
-  }
-
-  io.hazard.valid := valid
+  // The issue register can prepare the next group while the iterator owns
+  // the current one. Both destinations must stay visible to the scoreboard.
+  val waitingHazard = Option.when(parallelFp32)(IO(Output(Valid(new PipeHazard))))
+  val running = if (parallelFp32) RegInit(false.B) else false.B
+  val launch = WireInit(false.B)
+  val resultMask = WireDefault(UInt(dLenB.W), op.wmask)
+  val resultTail = WireInit(op.tail)
+  io.busy := valid || running
+  io.hazard.valid := valid || running
   io.hazard.bits.eg := op.wvd_eg
   io.hazard.bits.vat := op.vat
 
-  val iss_fire_pipe = Reg(Bool())
-  iss_fire_pipe := io.iss.valid
+  val iss_fire_pipe = RegNext(io.iss.valid, false.B)
+
+  // In recFN the leading bit of a subnormal selects exponent 129..107.
+  // Select that constant alongside normalization instead of putting an
+  // exponent adder behind the priority encoder in all 32 operand paths.
+  private def recodeSingle(bits: UInt): UInt = {
+    val exp = bits(30, 23)
+    val frac = bits(22, 0)
+    val first = PriorityEncoderOH(Reverse(frac))
+    val subExp = Mux1H(first, (0 until 23).map(i => (129 - i).U(9.W)))
+    val subFrac = Cat((frac << OHToUInt(first))(21, 0), 0.U(1.W))
+    val regular = Mux(exp.andR && frac.orR, 448.U(9.W), exp +& 129.U)
+    Cat(bits(31), Mux(exp.orR, Cat(regular, frac), Cat(subExp, subFrac)))
+  }
 
   val wideOperation = parallelFp32.B && op.rvs2_eew === 2.U &&
     (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
@@ -298,61 +369,83 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
     val finished = RegInit(VecInit.fill(laneCount)(false.B))
     val results = Reg(Vec(laneCount, UInt(32.W)))
     val exceptions = Reg(Vec(laneCount, UInt(5.W)))
-    val active = VecInit((0 until laneCount).map(lane => op.wmask(4 * lane)))
+    val prepared = valid && wideOperation && !iss_fire_pipe
+    launch := prepared && op.wmask.orR && !running
+    val owner = RegEnable(op.vat, launch)
+    val destination = RegEnable(op.wvd_eg, launch)
+    val mask = RegEnable(op.wmask, launch)
+    val tail = RegEnable(op.tail, launch)
+    when(launch) { running := true.B }
+    when(running && io.write.fire) { running := false.B }
+    when(running) {
+      io.hazard.bits.vat := owner
+      io.hazard.bits.eg := destination
+      resultMask := mask
+      resultTail := tail
+    }
+    waitingHazard.get.valid := running && valid
+    waitingHazard.get.bits.vat := op.vat
+    waitingHazard.get.bits.eg := op.wvd_eg
+    val active = VecInit((0 until laneCount).map(lane => mask(4 * lane)))
+    val preparedSqrt = RegEnable(!div_op, iss_fire_pipe && wideOperation)
     for (lane <- 0 until laneCount) {
-      val divider = Module(new hardfloat.DivSqrtRecFN_small(FType.S.exp, FType.S.sig,
+      val divider = Module(new hardfloat.DivSqrtRecFNToRaw_small(FType.S.exp, FType.S.sig,
         hardfloat.consts.divSqrtOpt_twoBitsPerCycle))
-      val source1 = FType.S.recode(op.rvs1_data(32 * lane + 31, 32 * lane))
-      val source2 = FType.S.recode(op.rvs2_data(32 * lane + 31, 32 * lane))
-      divider.io.inValid := iss_fire_pipe && wideOperation && active(lane)
-      divider.io.sqrtOp := !div_op
-      divider.io.a := Mux(ctrl.bool(FPSwapVdV2) && div_op, source1, source2)
-      divider.io.b := Mux(ctrl.bool(FPSwapVdV2) || !div_op, source2, source1)
+      val source1 = recodeSingle(op.rvs1_data(32 * lane + 31, 32 * lane))
+      val source2 = recodeSingle(op.rvs2_data(32 * lane + 31, 32 * lane))
+      val start = iss_fire_pipe && wideOperation && op.wmask(4 * lane)
+      divider.io.inValid := launch && op.wmask(4 * lane)
+      divider.io.sqrtOp := preparedSqrt
+      divider.io.a := RegEnable(Mux(ctrl.bool(FPSwapVdV2) && div_op, source1, source2), start)
+      divider.io.b := RegEnable(Mux(ctrl.bool(FPSwapVdV2) || !div_op, source2, source1), start)
       divider.io.roundingMode := op.frm
-      divider.io.detectTininess := hardfloat.consts.tininess_afterRounding
       when(divider.io.inValid) { assert(divider.io.inReady) }
-      when(divider.io.outValid_div || divider.io.outValid_sqrt) {
-        results(lane) := FType.S.ieee(divider.io.out)
-        exceptions(lane) := divider.io.exceptionFlags
+      val round = Module(new DivRoundIEEE(FType.S))
+      round.io.fire := divider.io.rawOutValid_div || divider.io.rawOutValid_sqrt
+      round.io.raw := divider.io.rawOut
+      round.io.rm := divider.io.roundingModeOut
+      round.io.invalid := divider.io.invalidExc
+      round.io.divideByZero := divider.io.infiniteExc
+      when(RegNext(round.io.fire, false.B)) {
+        results(lane) := round.io.data
+        exceptions(lane) := round.io.flags
         finished(lane) := true.B
       }
-      when(io.iss.valid) { finished(lane) := false.B }
+      when(launch) { finished(lane) := false.B }
     }
-    wideReady := (finished.asUInt | ~active.asUInt).andR
+    wideReady := running && (finished.asUInt | ~active.asUInt).andR
     wideData := VecInit(results.zip(active).map { case (result, enabled) =>
-      Mux(enabled, result, 0.U)
+      Mux(running && enabled, result, 0.U)
     }).asUInt
     wideFlags := exceptions.zip(active).map { case (flags, enabled) =>
-      Mux(enabled, flags, 0.U)
+      Mux(running && enabled, flags, 0.U)
     }.reduce(_ | _)
   }
 
-  val divSqrt_outs = divSqrts.zip(fTypes).map { case (f,ft) =>
+  // The scalar slot owns op until writeback. Capture recoded operands before
+  // the iterator, then round its raw output directly at the target precision.
+  val scalarResults = fTypes.map { ft =>
     val eew = log2Ceil(ft.ieeeWidth / 8)
-    f.io.inValid := iss_fire_pipe && op.rvd_eew === eew.U && (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
-
+    val prepare = iss_fire_pipe && op.rvd_eew === eew.U &&
+      (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
+    val scalarDivider = Module(new hardfloat.DivSqrtRecFNToRaw_small(ft.exp, ft.sig, 0))
     val recvs1 = ft.recode(rvs1_bits)
     val recvs2 = ft.recode(rvs2_bits)
-    f.io.a := Mux(ctrl.bool(FPSwapVdV2) && div_op, recvs1, recvs2)
-    f.io.b := Mux(ctrl.bool(FPSwapVdV2) || !div_op, recvs2, recvs1)
-    Fill(64 / ft.ieeeWidth, ft.ieee(f.io.out))
+    scalarDivider.io.inValid := RegNext(prepare, false.B)
+    scalarDivider.io.a := RegEnable(Mux(ctrl.bool(FPSwapVdV2) && div_op, recvs1, recvs2), prepare)
+    scalarDivider.io.b := RegEnable(Mux(ctrl.bool(FPSwapVdV2) || !div_op, recvs2, recvs1), prepare)
+    scalarDivider.io.roundingMode := op.frm
+    scalarDivider.io.sqrtOp := !div_op
+    when(scalarDivider.io.inValid) { assert(scalarDivider.io.inReady) }
+    val scalarRound = Module(new DivRoundIEEE(ft))
+    scalarRound.io.fire := scalarDivider.io.rawOutValid_div || scalarDivider.io.rawOutValid_sqrt
+    scalarRound.io.raw := scalarDivider.io.rawOut
+    scalarRound.io.rm := scalarDivider.io.roundingModeOut
+    scalarRound.io.invalid := scalarDivider.io.invalidExc
+    scalarRound.io.divideByZero := scalarDivider.io.infiniteExc
+    (RegNext(scalarRound.io.fire, false.B), Fill(64 / ft.ieeeWidth, scalarRound.io.data), scalarRound.io.flags)
   }
-
-  val divSqrt_out_valid = divSqrts.map { d => d.io.outValid_div || d.io.outValid_sqrt }
-  val divSqrt_out = Mux1H(divSqrt_out_valid, divSqrt_outs)
-
-  val divsqrt_exc = Reg(UInt(5.W))
-  val divsqrt_reg = Reg(UInt(64.W))
-  val divsqrt_valid = RegInit(false.B)
-
-  when (divSqrt_out_valid.orR) {
-    divsqrt_exc := Mux1H(divSqrt_out_valid, divSqrts.map(_.io.exceptionFlags))
-    divsqrt_reg := divSqrt_out
-    divsqrt_valid := true.B
-  }
-  when (io.write.fire) {
-    divsqrt_valid := false.B
-  }
+  val (divSqrt_out_valid, scalarData, scalarFlags) = scalarResults.unzip3
 
   // vfclass instruction
   val gen_vfclass = Mux1H(Seq(FType.H, FType.S).zipWithIndex.map { case (fType, i) =>
@@ -367,36 +460,40 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
 
   // Reciprocal Sqrt Approximation
   val recSqrt7 = Module(new VFRSQRT7)
-  recSqrt7.io.rvs2_input := Mux(valid && vfrsqrt7_inst, rvs2_bits, 0.U)
+  recSqrt7.io.rvs2_input := rvs2_bits
   recSqrt7.io.eew := op.rvs2_eew
 
   // Reciprocal Approximation
   val rec7 = Module(new VFREC7)
-  rec7.io.rvs2_input := Mux(valid && vfrec7_inst, rvs2_bits, 0.U)
+  rec7.io.rvs2_input := rvs2_bits
   rec7.io.eew := op.rvs2_eew
   rec7.io.frm := op.frm
 
-  val out = Mux1H(
-    Seq(vfclass_inst, vfrsqrt7_inst, vfrec7_inst, divsqrt_valid),
-    Seq(gen_vfclass, recSqrt7.io.out, rec7.io.out, divsqrt_reg)
-  )(63,0)
+  // Share the scalar return register. Estimates no longer drive the full
+  // write bus directly; a waiting scalar result survives a wide writeback.
+  val estimate = iss_fire_pipe && (vfclass_inst || vfrsqrt7_inst || vfrec7_inst)
+  val captureScalar = estimate || divSqrt_out_valid.orR
+  val selects = Seq(vfclass_inst, vfrsqrt7_inst, vfrec7_inst) ++ divSqrt_out_valid
+  val out = RegEnable(Mux1H(selects, Seq(gen_vfclass, recSqrt7.io.out, rec7.io.out) ++ scalarData), captureScalar)
+  val flags = RegEnable(Mux1H(selects, Seq(0.U(5.W), recSqrt7.io.exc, rec7.io.exc) ++ scalarFlags), captureScalar)
+  val scalarReady = RegInit(false.B)
+  when(captureScalar) { scalarReady := true.B }
+  when(io.write.fire && !running) { scalarReady := false.B }
 
-  io.write.valid := valid && Mux(wideOperation, wideReady,
-    vfclass_inst || vfrsqrt7_inst || vfrec7_inst || divsqrt_valid)
-  io.write.bits.eg := op.wvd_eg
-  io.write.bits.mask := FillInterleaved(8, op.wmask)
-  io.write.bits.data := Mux(wideOperation, wideData, Fill(dLenB >> 3, out))
+  val wideReturn = running || wideOperation
+  io.write.valid := Mux(running, wideReady, valid && Mux(wideOperation, !op.wmask.orR, scalarReady))
+  io.write.bits.eg := io.hazard.bits.eg
+  io.write.bits.mask := FillInterleaved(8, resultMask)
+  io.write.bits.data := Mux(wideReturn, wideData, Fill(dLenB >> 3, out))
   io.stall := valid
-  last := io.write.fire
+  last := launch || (!running && io.write.fire)
 
-  io.set_fflags.valid := Mux(wideOperation, io.write.fire,
-    divsqrt_valid || (vfrsqrt7_inst && io.write.fire) || (vfrec7_inst && io.write.fire))
-  io.set_fflags.bits := Mux(wideOperation, wideFlags, Mux(divsqrt_valid, divsqrt_exc,
-    (recSqrt7.io.exc & Fill(5, vfrsqrt7_inst)) | (rec7.io.exc & Fill(5, vfrec7_inst))))
+  io.set_fflags.valid := io.write.fire && (wideReturn || !vfclass_inst)
+  io.set_fflags.bits := Mux(wideReturn, wideFlags, flags)
 
   io.scalar_write.valid := false.B
   io.scalar_write.bits := DontCare
 
   io.acc := false.B
-  io.tail := op.tail
+  io.tail := resultTail
 }

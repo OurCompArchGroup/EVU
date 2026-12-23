@@ -9,7 +9,7 @@ import freechips.rocketchip.tile._
 import xiangshan.evu.common._
 import xiangshan.evu.insns._
 
-class FMAPipeIO(implicit p: Parameters) extends Bundle {
+class FMAPipeIO extends Bundle {
   val valid = Input(Bool())
   val frm = Input(UInt(3.W))
   val addsub = Input(Bool())
@@ -108,7 +108,7 @@ class TandemFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) {
 
 class MulAddRecFNPipeUnrounded(latency: Int, expWidth: Int, sigWidth: Int) extends Module {
   override def desiredName = s"MulAddRecFNPipeUnrounded_l${latency}_e${expWidth}_s${sigWidth}"
-  require(latency<=2)
+  require(latency == 2 || latency == 3)
 
   val io = IO(new Bundle {
     val validin = Input(Bool())
@@ -117,10 +117,8 @@ class MulAddRecFNPipeUnrounded(latency: Int, expWidth: Int, sigWidth: Int) exten
     val b = Input(Bits((expWidth + sigWidth + 1).W))
     val c = Input(Bits((expWidth + sigWidth + 1).W))
     val roundingMode   = Input(UInt(3.W))
-    val detectTininess = Input(UInt(1.W))
     val out = Output(new hardfloat.RawFloat(expWidth, sigWidth + 2))
     val invalidExc = Output(Bool())
-    val validout = Output(Bool())
   })
 
   val mulAddRecFNToRaw_preMul = Module(new hardfloat.MulAddRecFNToRaw_preMul(expWidth, sigWidth))
@@ -131,24 +129,24 @@ class MulAddRecFNPipeUnrounded(latency: Int, expWidth: Int, sigWidth: Int) exten
   mulAddRecFNToRaw_preMul.io.b  := io.b
   mulAddRecFNToRaw_preMul.io.c  := io.c
 
-  val mulAddResult = (mulAddRecFNToRaw_preMul.io.mulAddA * mulAddRecFNToRaw_preMul.io.mulAddB) +& mulAddRecFNToRaw_preMul.io.mulAddC
-
-  val valid_stage0 = Wire(Bool())
-
-  val postmul_regs = if(latency>0) 1 else 0
-  mulAddRecFNToRaw_postMul.io.fromPreMul   := Pipe(io.validin, mulAddRecFNToRaw_preMul.io.toPostMul, postmul_regs).bits
-  mulAddRecFNToRaw_postMul.io.mulAddResult := Pipe(io.validin, mulAddResult, postmul_regs).bits
-  mulAddRecFNToRaw_postMul.io.roundingMode := Pipe(io.validin, io.roundingMode, postmul_regs).bits
-  valid_stage0                             := Pipe(io.validin, false.B, postmul_regs).valid
-
-  val round_regs = if(latency==2) 1 else 0
-  io.validout       := Pipe(valid_stage0, false.B, round_regs).valid
-  io.out            := Pipe(valid_stage0, mulAddRecFNToRaw_postMul.io.rawOut, round_regs).bits
-  io.invalidExc     := Pipe(valid_stage0, mulAddRecFNToRaw_postMul.io.invalidExc, round_regs).bits
+  // Align C and multiply A*B concurrently. Keep every product bit through
+  // the new boundary; the only rounding is still after postMul.
+  val pre = mulAddRecFNToRaw_preMul.io
+  val post = mulAddRecFNToRaw_postMul.io
+  val product = Pipe(io.validin, pre.mulAddA * pre.mulAddB, 1)
+  val addend = Pipe(io.validin, pre.mulAddC, 1)
+  val sum = Pipe(product.valid, product.bits +& addend.bits, latency - 2)
+  post.mulAddResult := sum.bits
+  post.fromPreMul := Pipe(io.validin, pre.toPostMul, latency - 1).bits
+  post.roundingMode := Pipe(io.validin, io.roundingMode, latency - 1).bits
+  io.out := RegEnable(post.rawOut, sum.valid)
+  io.invalidExc := RegEnable(post.invalidExc, sum.valid)
 }
 
 class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) {
-  require (depth >= 4)
+  require(depth == 4 || depth == 5)
+  // PACK always consumes the two FP32 rounders, before H/S selection.
+  val product32 = IO(Output(Vec(2, UInt(32.W))))
 
   val out_eew_pipe = Pipe(io.valid, io.out_eew, depth-1)
   val frm_pipe = Pipe(io.valid, io.frm, depth-1)
@@ -188,10 +186,7 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
     FType.H -> (ha, hb, hc),
   )
 
-  val ftype_conditions = Map( // eew, ignore altfmt, altfmt (only eew currently used)
-    FType.S -> (2.U, false.B, false.B),
-    FType.H -> (1.U, false.B, false.B),
-  )
+  val typeEew = Map(FType.S -> 2.U, FType.H -> 1.U)
 
   val ftype_used_for = Map(
     FType.S -> Seq(FType.S, FType.H),
@@ -220,11 +215,11 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
     FType.H -> Wire(Vec(8, UInt(5.W))),
   )
 
-  out.foreach{ case (key, value) => value := DontCare }
-  exc.foreach{ case (key, value) => value := DontCare }
+  out.values.foreach(_ := DontCare)
+  exc.values.foreach(_ := DontCare)
 
-  val out_select = ftype_conditions.map { case (key, cond) =>
-    key -> (out_eew_pipe.bits === cond._1)
+  val out_select = typeEew.map { case (key, eew) =>
+    key -> (out_eew_pipe.bits === eew)
   }
 
   fma_types.foldLeft(Map(
@@ -237,7 +232,6 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
     fma.io.validin      := s1_valid
     fma.io.op           := Mux(s1_valid, s1_op, 0.U)
     fma.io.roundingMode := Mux(s1_valid, s1_frm, 0.U)
-    fma.io.detectTininess := hardfloat.consts.tininess_afterRounding
 
     val a = Wire(UInt(fma_type.recodedWidth.W))
     val b = Wire(UInt(fma_type.recodedWidth.W))
@@ -248,10 +242,10 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
     c := DontCare
 
     usedFor.foreach { data_type =>
-      val cond = ftype_conditions(data_type)
+      val eew = typeEew(data_type)
       val index = counts(data_type)
 
-      val select_a = io.a_eew === cond._1
+      val select_a = io.a_eew === eew
       val in_a = recoded_in(data_type)._1(index)
       val wide_a = if (data_type != fma_type) {
         widen(in_a, data_type, fma_type, select_a)
@@ -262,7 +256,7 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
         a := wide_a
       }
 
-      val select_b = io.b_eew === cond._1
+      val select_b = io.b_eew === eew
       val in_b = recoded_in(data_type)._2(index)
       val wide_b = if (data_type != fma_type) {
         widen(in_b, data_type, fma_type, select_b)
@@ -273,7 +267,7 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
         b := wide_b
       }
 
-      val select_c = io.c_eew === cond._1
+      val select_c = io.c_eew === eew
       val in_c = recoded_in(data_type)._3(index)
       val wide_c = if (data_type != fma_type) {
         widen(in_c, data_type, fma_type, select_c)
@@ -292,13 +286,15 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
       narrower.io.invalidExc := fma.io.invalidExc
       narrower.io.infiniteExc := false.B
 
+      val word = data_type.ieee(narrower.io.out)
+      if (data_type == FType.S) product32(index) := word
       when (select_out) {
-        out(data_type)(index) := Pipe(fma.io.validout, data_type.ieee(narrower.io.out), depth-4).bits
+        out(data_type)(index) := word
         // Exception enables are per byte, while index counts FP elements.
         // Keep all five flags (NV/DZ/OF/UF/NX) with their result element.
         val firstByte = index * ftype_exc_lanes(data_type)
         exc(data_type).slice(firstByte, firstByte + ftype_exc_lanes(data_type)).foreach {
-          _ := Pipe(fma.io.validout, narrower.io.exceptionFlags, depth-4).bits
+          _ := narrower.io.exceptionFlags
         }
       }
     }
@@ -319,6 +315,7 @@ class SegmentedFMAPipe(depth: Int)(implicit p: Parameters) extends FMAPipe()(p) 
 
 trait FMAFactory extends FunctionalUnitFactory {
   def depth: Int
+  def normalLatency: Int = depth
   def base_insns = Seq(
     FADD.VV, FADD.VF, FSUB.VV, FSUB.VF, FRSUB.VF,
     FMUL.VV, FMUL.VF,
@@ -339,7 +336,7 @@ trait FMAFactory extends FunctionalUnitFactory {
     insn.restrictSEW(1, 2).filter { variant =>
       !(variant.lookup(SEW).value == 2 && variant.lookup(Wide2VD).value == 1)
     }
-  }.map(_.pipelined(depth))
+  }.map(_.pipelined(normalLatency))
 }
 
 case class SIMDFPFMAFactory(depth: Int, segmentedFPFMA: Boolean = false) extends FMAFactory {
@@ -347,23 +344,40 @@ case class SIMDFPFMAFactory(depth: Int, segmentedFPFMA: Boolean = false) extends
   def generate(implicit p: Parameters) = new FPFMAPipe(depth, segmentedFPFMA)(p)
 }
 
-case class SplitFMAFactory(depth: Int, segmented: Boolean) extends FMAFactory {
-  def insns = base_insns :+ xiangshan.evu.EvuBlock.instruction(true).pipelined(depth + 2)
-  def generate(implicit p: Parameters) = new FPFMAPipe(depth, segmented, true)
+case class SplitFMAFactory(depth: Int, segmented: Boolean, evuOnly: Boolean = false) extends FMAFactory {
+  // Only the direct writeback is registered. PACK takes the rounded product
+  // at the arithmetic output and reserves its own, later writeback slot.
+  override def normalLatency: Int = depth + 1
+  require(normalLatency < depth + FPLowpConvertFactory.packLatency)
+  require(depth + FPLowpConvertFactory.packLatency <= (1 << PipelineStagesMinus1.width),
+    "FMA + PACK return slot must fit the instruction decoder")
+  override def base_insns = if (evuOnly) {
+    Seq(FADD.VV, FSUB.VV, FMUL.VV, FMACC.VV, FREDUSUM.VV)
+      .flatMap(_.restrictSEW(1, 2)).map(_.pipelined(normalLatency))
+  } else super.base_insns
+  def insns = base_insns :+ xiangshan.evu.EvuBlock.instruction(true).pipelined(depth + FPLowpConvertFactory.packLatency)
+  def generate(implicit p: Parameters) = {
+    require(evuOnly == p(VectorParamsKey).evuCommandSubset)
+    new FPFMAPipe(depth, segmented, true)
+  }
 }
 
 
 class FPFMAPipe(depth: Int, segmentedFPFMA: Boolean, val blockPort: Boolean = false)(implicit p: Parameters)
-    extends PipelinedFunctionalUnit(depth + (if (blockPort) 2 else 0))(p) with HasFPUParameters {
+    extends PipelinedFunctionalUnit(depth + (if (blockPort) FPLowpConvertFactory.packLatency else 0))(p) with HasFPUParameters {
   val toPack = Option.when(blockPort)(IO(Output(Valid(new BlockPackInputToken(dLen, log2Ceil(egsTotal))))))
   val fromPack = Option.when(blockPort)(IO(Input(Valid(new BlockPackResultToken(dLen / 8, log2Ceil(egsTotal))))))
-  val supported_insns = SIMDFPFMAFactory(depth, segmentedFPFMA).insns
+  private val evuOperands = blockPort && vParams.evuCommandSubset
+  private val factory: FMAFactory = if (blockPort) SplitFMAFactory(depth, segmentedFPFMA, evuOperands)
+    else SIMDFPFMAFactory(depth, segmentedFPFMA)
+  val supported_insns = factory.base_insns
 
   io.stall := false.B
   io.set_vxsat := false.B
 
-  val ctrl = new VectorDecoder(io.pipe(0).bits, supported_insns, Seq(
-    FPAdd, FPMul, FPSwapVdV2, FPFMACmd))
+  // Decode alongside the operand registers. A bubble cannot start a lane.
+  private val ctrl = RegNext(Wire(new VectorDecodedControl(supported_insns, Seq(
+    FPAdd, FPMul, FPSwapVdV2, FPFMACmd))).decode(io.iss.op))
 
   val vs1_eew = io.pipe(0).bits.rvs1_eew
   val vs2_eew = io.pipe(0).bits.rvs2_eew
@@ -378,40 +392,63 @@ class FPFMAPipe(depth: Int, segmentedFPFMA: Boolean, val blockPort: Boolean = fa
                        Seq("h3F8000003F800000".U, "h3C003C003C003C00".U))
   val fmaCmd = ctrl.uint(FPFMACmd)
   def packing(op: ExecuteMicroOpWithData): Bool = blockPort.B && xiangshan.evu.EvuBlock.pack(op.funct3, op.funct6)
-  val packMultiply = packing(io.pipe(0).bits)
+  // Only PACK uses OPIVV on this path. Register its classification alongside
+  // the arithmetic controls, before the 16-way descriptor selection.
+  val packMultiply = if (evuOperands) RegNext(io.iss.op.funct3 === VectorConsts.OPIVV)
+    else packing(io.pipe(0).bits)
   val descriptor = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(dLen / 32, UInt(32.W)))(io.pipe(0).bits.scalar(10,7))
 
   val vec_rvs1 = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(nTandemFMA, UInt(64.W)))
   val vec_rvs2 = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(nTandemFMA, UInt(64.W)))
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(nTandemFMA, UInt(64.W)))
 
+  // EvuVectorBackend emits equal-width FADD/FSUB, FMUL, FMACC and
+  // FREDUSUM. PACK is an FP32 multiply. FWCVT goes to FPConv, not here.
+  if (evuOperands) {
+    when(io.pipe(0).valid) {
+      assert(packMultiply === packing(io.pipe(0).bits))
+      assert(!ctrl_widen_vs1 && !ctrl_widen_vs2, "Unexpected widening EVU FMA")
+      when(packMultiply) { assert(vd_eew === 2.U) }
+      .otherwise {
+        assert(ctrl.bool(FPAdd) || ctrl.bool(FPMul))
+        assert(!ctrl.bool(FPSwapVdV2), "Unexpected EVU FMA operand swap")
+      }
+    }
+  }
+  private def widenPair(data: UInt, i: Int): UInt = {
+    val pair = Cat(extractElem(data, 1.U, eidx + (2 * i + 1).U)(15, 0),
+      extractElem(data, 1.U, eidx + (2 * i).U)(15, 0))
+    Cat(0.U(16.W), pair(31, 16), 0.U(16.W), pair(15, 0))
+  }
+
+  private val packProducts = Option.when(blockPort)(Wire(Vec(nTandemFMA, UInt(64.W))))
   val pipe_out = (0 until nTandemFMA).map { i =>
     // A 64-bit lane holds two FP32 elements or four FP16 elements.
     val fma_pipe = if (segmentedFPFMA) Module(new SegmentedFMAPipe(depth)) else Module(new TandemFMAPipe(depth))
-    val widening_vs1_bits = Cat(
-      0.U(16.W),
-      extractElem(io.pipe(0).bits.rvs1_data, 1.U, eidx + (i << 1).U + 1.U)(15,0),
-      0.U(16.W),
-      extractElem(io.pipe(0).bits.rvs1_data, 1.U, eidx + (i << 1).U + 0.U)(15,0)
-    )
-    val vs1_bits = Mux(ctrl_widen_vs1, widening_vs1_bits, vec_rvs1(i))
-
-    val widening_vs2_bits = Cat(
-      0.U(16.W),
-      extractElem(io.pipe(0).bits.rvs2_data, 1.U, eidx + (i << 1).U + 1.U)(15,0),
-      0.U(16.W),
-      extractElem(io.pipe(0).bits.rvs2_data, 1.U, eidx + (i << 1).U + 0.U)(15,0)
-    )
-    val vs2_bits = Mux(ctrl_widen_vs2, widening_vs2_bits, vec_rvs2(i))
-
+    packProducts.foreach { products => products(i) := (fma_pipe match {
+      case split: SegmentedFMAPipe => split.product32.asUInt
+      case _ => fma_pipe.io.out
+    }) }
+    val vs1_bits = if (evuOperands) vec_rvs1(i) else
+      Mux(ctrl_widen_vs1, widenPair(io.pipe(0).bits.rvs1_data, i), vec_rvs1(i))
+    val vs2_bits = if (evuOperands) vec_rvs2(i) else
+      Mux(ctrl_widen_vs2, widenPair(io.pipe(0).bits.rvs2_data, i), vec_rvs2(i))
     val vs3_bits = vec_rvd(i)
 
     fma_pipe.io.addsub := !packMultiply && ctrl.bool(FPAdd) && !ctrl.bool(FPMul)
     fma_pipe.io.mul := packMultiply || (ctrl.bool(FPMul) && !ctrl.bool(FPAdd))
     fma_pipe.io.out_eew := vd_eew
 
-    // FMA
-    when(packMultiply) {
+    if (evuOperands) {
+      // The lane replaces B with recoded one on add/sub and C with
+      // product-signed zero on multiply. Neither needs a second outer mux.
+      fma_pipe.io.a := vs2_bits
+      fma_pipe.io.b := Mux(packMultiply, Fill(2, Cat(false.B, descriptor(30, 0))), vs1_bits)
+      fma_pipe.io.c := Mux(fma_pipe.io.addsub, vs1_bits, vs3_bits)
+      fma_pipe.io.a_eew := vd_eew
+      fma_pipe.io.b_eew := vd_eew
+      fma_pipe.io.c_eew := vd_eew
+    } else when(packMultiply) {
       fma_pipe.io.a := vs2_bits
       fma_pipe.io.b := Fill(2, Cat(false.B, descriptor(30,0)))
       fma_pipe.io.c := 0.U
@@ -467,33 +504,38 @@ class FPFMAPipe(depth: Int, segmentedFPFMA: Boolean, val blockPort: Boolean = fa
     fma_pipe.io
   }
 
-  io.write.valid := io.pipe(depth-1).valid
-  io.write.bits.eg := io.pipe(depth-1).bits.wvd_eg
-  io.write.bits.mask := FillInterleaved(8, io.pipe(depth-1).bits.wmask)
-  io.write.bits.data := pipe_out.map(_.out).asUInt
-
-  io.set_fflags.valid := io.write.valid
-  io.set_fflags.bits := pipe_out.map(_.exc).flatten.zipWithIndex.map {
-    case (e,i) => Mux(io.pipe(depth-1).bits.wmask(i), e, 0.U)
+  val mid = io.pipe(depth - 1)
+  val rounded = pipe_out.map(_.out).asUInt
+  val maskedFlags = pipe_out.map(_.exc).flatten.zipWithIndex.map {
+    case (e,i) => Mux(mid.bits.wmask(i), e, 0.U)
   }.reduce(_|_)
+  val capture = mid.valid && !packing(mid.bits)
+  val ordinary = io.pipe(factory.normalLatency - 1)
+  val normalWrite = ordinary.valid && !packing(ordinary.bits)
+  io.write.valid := normalWrite
+  io.write.bits.eg := ordinary.bits.wvd_eg
+  io.write.bits.mask := FillInterleaved(8, ordinary.bits.wmask)
+  io.write.bits.data := (if (blockPort) RegEnable(rounded, capture) else rounded)
+  io.set_fflags.valid := normalWrite
+  io.set_fflags.bits := (if (blockPort) RegEnable(maskedFlags, capture) else maskedFlags)
   io.scalar_write.valid := false.B
   io.scalar_write.bits := DontCare
   if (blockPort) {
-    val mid = io.pipe(depth - 1)
+    // A PACK product can leave while the previous normal result writes back.
     val converting = mid.valid && packing(mid.bits)
-    val keep = mid.bits.rvs1_data.asTypeOf(Vec(dLen / 32, UInt(32.W)))(mid.bits.scalar(10,7))(31)
+    // FMA tokens advance every cycle, including bubbles. Carry the selected
+    // sign bit instead of forwarding the entire descriptor row through EXU.
+    val keep = ShiftRegister(descriptor(31), depth - 1)
     toPack.get.valid := converting
-    toPack.get.bits.product := Mux(keep, pipe_out.map(_.out).asUInt, 0.U)
+    toPack.get.bits.product := packProducts.get.asUInt
+    toPack.get.bits.keep := keep
     toPack.get.bits.destinationEg := mid.bits.wvd_eg
     toPack.get.bits.slot := xiangshan.evu.EvuBlock.packSlot(mid.bits.scalar)
     val productFlags = pipe_out.flatMap(_.exc).reduce(_ | _)
     toPack.get.bits.productFlags := productFlags
-    when(converting) {
-      io.write.valid := false.B
-      io.set_fflags.valid := false.B
-    }
-    val last = io.pipe(depth + 1)
+    val last = io.pipe(depth + FPLowpConvertFactory.packLatency - 1)
     val packResultExpected = last.valid && packing(last.bits)
+    assert(!(packResultExpected && normalWrite), "FMA writeback slot double-booked")
     assert(fromPack.get.valid === packResultExpected,
       "block.pack result token must match the reserved FMA writeback cycle")
     when(packResultExpected) {

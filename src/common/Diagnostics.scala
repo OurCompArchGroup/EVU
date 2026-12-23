@@ -3,14 +3,21 @@ package xiangshan.evu.common
 import chisel3._
 import chisel3.util._
 import xiangshan.evu.insns.FEXP2_V
-import xiangshan.evu.EvuLowPrecision
+import xiangshan.evu.{EvuLowPrecision, EvuNative}
 
 /** Diagnostic categories describe executed work, not architectural FLOPs. */
 object EvuOpClass {
   val names = Seq("mul", "addsub", "max", "exp2", "fma", "other",
     "e0_mul", "e0_addsub", "e0_max", "e0_exp2", "e0_other",
-    "red_sum", "red_max", "red_other", "xx8", "mxfp", "bf16_add", "bf16_mul", "packed_e4m3_mul")
+    "red_sum", "red_max", "red_other", "raw_cvt", "mx_cvt", "bf16_add", "bf16_mul",
+    "packed_e4m3_mul", "bf16_cvt", "matrix_cvt", "matrix_dot")
   val width: Int = log2Ceil(names.size)
+
+  private def code(name: String): UInt = {
+    val index = names.indexOf(name)
+    require(index >= 0, name)
+    index.U(width.W)
+  }
 
   def apply(op: ExecuteMicroOp): UInt = {
     val id = WireDefault(5.U(width.W))
@@ -28,12 +35,16 @@ object EvuOpClass {
       id := Mux(f6.isOneOf(OPFFunct6.fredusum, OPFFunct6.fredosum, OPFFunct6.fwredusum, OPFFunct6.fwredosum),
         11.U, Mux(f6 === OPFFunct6.fredmax, 12.U, 13.U))
     }
-    when(EvuLowPrecision.backend(op.funct3, op.funct6, op.rs1)) {
-      id := Mux(EvuLowPrecision.scaledBackend(op.funct6, op.rs1), 15.U, 14.U)
-    }
-    when(EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)) {
-      id := Mux(op.funct6 === EvuLowPrecision.packedProductFunct6.U, 18.U,
-        Mux(op.funct6 === EvuLowPrecision.bf16AddFunct6.U, 16.U, 17.U))
+    when(EvuNative.isConvertOp(op.funct3, op.funct6)) {
+      id := code("matrix_cvt")
+    }.elsewhen(EvuNative.isDotOp(op.funct3, op.funct6)) {
+      id := code("matrix_dot")
+    }.elsewhen(EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)) {
+      id := Mux(op.funct6 === EvuLowPrecision.packedProductFunct6.U, code("packed_e4m3_mul"),
+        Mux(op.funct6 === EvuLowPrecision.bf16AddFunct6.U, code("bf16_add"), code("bf16_mul")))
+    }.elsewhen(EvuLowPrecision.backend(op.funct3, op.funct6, op.rs1)) {
+      id := Mux(EvuLowPrecision.bf16Conversion(op.funct6, op.rs1), code("bf16_cvt"),
+        Mux(EvuLowPrecision.scaledBackend(op.funct6, op.rs1), code("mx_cvt"), code("raw_cvt")))
     }
     id
   }
@@ -49,7 +60,11 @@ object EvuOpClass {
     })) else 0.U
     val conversion = EvuLowPrecision.backend(op.funct3, op.funct6, op.rs1) &&
       !EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)
-    Mux(conversion, lowp, ordinary)
+    // Descriptor commands use a full EG internally, even for a partial conversion.
+    // A dot produces one FP32 accumulator, regardless of its 32 input pairs.
+    val lanes = Mux(conversion, lowp, ordinary)
+    if (sew == 2) Mux(EvuNative.isConvertOp(op.funct3, op.funct6), EvuNative.operandCount(op.scalar),
+      Mux(EvuNative.isDotOp(op.funct3, op.funct6), 1.U, lanes)) else lanes
   }
 }
 
@@ -106,7 +121,15 @@ class EvuMemoryDiagnostic extends Bundle {
   val cancelled = UInt(64.W)
 }
 
-object EvuReadClass { val names = Seq("fp_fma", "fp_cmp", "fp_exp", "store", "other", "fp_xx8", "fp_mxfp") }
+object EvuReadClass {
+  val names = Seq("fp_fma", "fp_cmp", "fp_exp", "store", "other") ++ LowpPath.names
+  val store = names.indexOf("store")
+  val other = names.indexOf("other")
+  def index(path: String): Int = names.indexOf(path) match {
+    case -1 => other
+    case id => id
+  }
+}
 class EvuReadPerf extends Bundle {
   val requests = UInt(64.W)
   val grants = UInt(64.W)

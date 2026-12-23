@@ -19,13 +19,47 @@ case object FPConvFactory extends FunctionalUnitFactory {
   def generate(implicit p: Parameters) = new FPConvPipe()(p)
 }
 
-// Fixed depth 3
-// s0 - convert to raw/recoded
-// s1/s2 - perform conversion
+// EVU exposes only signed 32-bit FCVT.X.F. Align the IEEE significand at
+// the existing first boundary, leaving rounding and sign correction for s1.
+private object SignedWordFromFP32 {
+  def apply(input: UInt, valid: Bool, stageRm: UInt): (UInt, UInt) = {
+    val exp = input(30, 23)
+    val frac = input(22, 0)
+    val negative = input(31)
+    val nan = exp.andR && frac.orR
+    // In [2^30,2^31) FP32 spacing is 128: rounding cannot cross the limit.
+    // -2^31 is the only representable signed word with biased exponent 158.
+    val invalid = RegEnable(exp > 158.U || (exp === 158.U && (!negative || frac.orR)), valid)
+    val sign = RegEnable(negative && !nan, valid)
+    val atLeastOne = exp >= 127.U
+    val shift = exp(4, 0) + 1.U // (exp - 127) mod 32
+    val aligned = Cat(1.U(1.W), frac) << shift
+    val magnitude = RegEnable(Mux(atLeastOne, aligned(54, 23), 0.U), valid)
+    val guard = RegEnable(Mux(atLeastOne, aligned(22), exp === 126.U), valid)
+    val sticky = RegEnable(Mux(atLeastOne, aligned(21, 0).orR,
+      frac.orR || (exp =/= 126.U && exp.orR)), valid)
+
+    val inexact = guard || sticky
+    val odd = stageRm === consts.round_odd
+    val increment = (stageRm === consts.round_near_even && guard && (sticky || magnitude(0))) ||
+      (stageRm === consts.round_near_maxMag && guard) ||
+      ((stageRm === consts.round_min || odd) && sign && inexact) ||
+      (stageRm === consts.round_max && !sign && inexact)
+    val signed = magnitude ^ Fill(32, sign)
+    val rounded = Mux(sign ^ increment, signed + 1.U, signed) | (odd && inexact)
+    val saturated = Cat(sign, Fill(31, !sign))
+    (Mux(invalid, saturated, rounded), Cat(invalid, 0.U(3.W), !invalid && inexact))
+  }
+}
+
+// Fixed depth 3 including the host operand register.
 class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUParameters {
+  private val evuOnly = p(VectorParamsKey).evuCommandSubset
   val io = IO(new Bundle {
     val valid = Input(Bool())
     val in = Input(UInt(64.W))
+    // EVU widens only FP16. Keep selection of the row half off the I32 normalizer.
+    val halfPair = Option.when(evuOnly)(Input(UInt(32.W)))
     val in_eew = Input(UInt(2.W))
     val widen = Input(Bool())
     val narrow = Input(Bool())
@@ -68,13 +102,11 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
 
   val raw16as32 = VecInit(raw16.map(r => raw2raw(FType.S, r)))
 
-  val s2i = Seq.fill(2)(Module(new RecFNToINDynamic(FType.S.exp, FType.S.sig, Seq(8, 16, 32))))
-  val h2i = Seq.fill(2)(Module(new RecFNToINDynamic(FType.H.exp, FType.H.sig, Seq(8, 16))))
+  val s2i = Seq.fill(if (evuOnly) 0 else 2)(Module(new RecFNToINDynamic(FType.S.exp, FType.S.sig, Seq(8, 16, 32))))
+  val h2i = Seq.fill(if (evuOnly) 0 else 2)(Module(new RecFNToINDynamic(FType.H.exp, FType.H.sig, Seq(8, 16))))
 
   s2i.zipWithIndex.foreach { case (f, i) =>
-    f.io.in := RegEnable(raw2rec(FType.S,
-      Mux(io.in_eew === 2.U, raw32(i), raw16as32(2*i))
-    ), io.valid)
+    f.io.in := RegEnable(raw2rec(FType.S, Mux(io.in_eew === 2.U, raw32(i), raw16as32(2*i))), io.valid)
   }
   h2i.zipWithIndex.foreach { case (f, i) =>
     f.io.in := RegEnable(raw2rec(FType.H, raw16(2*i+1)), io.valid)
@@ -97,11 +129,7 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
     f2i.io.roundingMode := Mux(s1_truncating, 1.U, s1_frm)
   }
 
-  val i2s = Seq(
-    Module(new hardfloat.INToRecFN(32, FType.S.exp, FType.S.sig)),
-    Module(new hardfloat.INToRecFN(32, FType.S.exp, FType.S.sig))
-  )
-  val i2h = Seq(
+  val i2h = if (evuOnly) Seq.empty else Seq(
     Module(new hardfloat.INToRecFN(32, FType.H.exp, FType.H.sig)),
     Module(new hardfloat.INToRecFN(16, FType.H.exp, FType.H.sig)),
     Module(new hardfloat.INToRecFN(32, FType.H.exp, FType.H.sig)),
@@ -111,8 +139,27 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   def sext(w: Int, in: UInt): UInt = if (w == in.getWidth) in else
     Fill(w - in.getWidth, io.signed && in(in.getWidth-1)) ## in
 
-  i2s.zipWithIndex.foreach { case (f, i) =>
-    f.io.in := RegEnable(Mux(io.in_eew === 1.U, sext(32, in16(2*i)), in32(i)), io.valid)
+  val i2s = Seq.tabulate(2) { i =>
+    if (evuOnly) {
+      // Use INToRecFN's raw/round boundary as the existing s0 register.
+      // Every nonzero signed I32 rounds to a normal, finite FP32 value.
+      val raw = RegEnable(rawFloatFromIN(true.B, in32(i)), io.valid)
+      val round = Module(new RoundAnyRawFNToRecFN(raw.expWidth, 32, FType.S.exp, FType.S.sig,
+        consts.flRoundOpt_sigMSBitAlwaysZero | consts.flRoundOpt_neverUnderflows | consts.flRoundOpt_neverOverflows))
+      round.io.in := raw
+      round.io.invalidExc := false.B
+      round.io.infiniteExc := false.B
+      round.io.roundingMode := s1_frm
+      round.io.detectTininess := consts.tininess_afterRounding
+      (round.io.out, round.io.exceptionFlags)
+    } else {
+      val f = Module(new INToRecFN(32, FType.S.exp, FType.S.sig))
+      f.io.in := RegEnable(Mux(io.in_eew === 1.U, sext(32, in16(2*i)), in32(i)), io.valid)
+      f.io.signedIn := s1_signed
+      f.io.roundingMode := s1_frm
+      f.io.detectTininess := consts.tininess_afterRounding
+      (f.io.out, f.io.exceptionFlags)
+    }
   }
   i2h.zipWithIndex.foreach { case (f, i) =>
     val w = if (i % 2 == 0) 32 else 16
@@ -121,7 +168,7 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
       Mux(io.in_eew === 2.U, narrowInput, sext(w, in16(i)))), io.valid)
   }
 
-  (i2h ++ i2s).foreach { i2f =>
+  i2h.foreach { i2f =>
     i2f.io.signedIn := s1_signed
     i2f.io.roundingMode := s1_frm
     i2f.io.detectTininess := hardfloat.consts.tininess_afterRounding
@@ -130,8 +177,10 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val h2s = Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.H.exp, FType.H.sig, FType.S.exp, FType.S.sig)))
   val s2h = Seq.fill(2)(Module(new hardfloat.RecFNToRecFN(FType.S.exp, FType.S.sig, FType.H.exp, FType.H.sig)))
 
-  h2s(0).io.in := RegEnable(raw2rec(FType.H, raw16(0)), io.valid)
-  h2s(1).io.in := RegEnable(raw2rec(FType.H, raw16(2)), io.valid)
+  for (i <- h2s.indices) {
+    val half = io.halfPair.map(pair => f2raw(FType.H, pair(16*i+15,16*i))).getOrElse(raw16(2*i))
+    h2s(i).io.in := RegEnable(raw2rec(FType.H, half), io.valid)
+  }
   s2h(0).io.in := RegEnable(raw2rec(FType.S, raw32(0)), io.valid)
   s2h(1).io.in := RegEnable(raw2rec(FType.S, raw32(1)), io.valid)
 
@@ -151,14 +200,16 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
 
   def toExc(iFlags: UInt) = Cat(iFlags(2,1).orR, 0.U(3.W), iFlags(0))
 
-  val i2s_out = i2s.map(f => RegEnable(FType.S.ieee(f.io.out), s1_valid))
+  val i2s_out = i2s.map(f => RegEnable(FType.S.ieee(f._1), s1_valid))
   val i2h_out = i2h.map(f => RegEnable(FType.H.ieee(f.io.out), s1_valid))
-  val i2s_exc = i2s.map(f => RegEnable(f.io.exceptionFlags, s1_valid))
+  val i2s_exc = i2s.map(f => RegEnable(f._2, s1_valid))
   val i2h_exc = i2h.map(f => RegEnable(f.io.exceptionFlags, s1_valid))
 
-  val s2i_out = s2i.map(f => RegEnable(f.io.out, s1_valid))
+  val words = if (evuOnly) in32.map(x => SignedWordFromFP32(x, io.valid, s1_frm))
+    else s2i.map(f => (f.io.out, toExc(f.io.intExceptionFlags)))
+  val s2i_out = words.map(w => RegEnable(w._1, s1_valid))
   val h2i_out = h2i.map(f => RegEnable(f.io.out, s1_valid))
-  val s2i_exc = s2i.map(f => RegEnable(toExc(f.io.intExceptionFlags), s1_valid))
+  val s2i_exc = words.map(w => RegEnable(w._2, s1_valid))
   val h2i_exc = h2i.map(f => RegEnable(toExc(f.io.intExceptionFlags), s1_valid))
 
   val h2s_out = h2s.map(f => RegEnable(FType.S.ieee(f.io.out), s1_valid))
@@ -176,7 +227,7 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
       out := VecInit(i2s_out).asUInt
       for (i <- 0 until 8) { exc(i) := i2s_exc(i/4) }
     }
-    when (s2_out_eew === 1.U) {
+    if (!evuOnly) when (s2_out_eew === 1.U) {
       out := VecInit(i2h_out).asUInt
       for (i <- 0 until 8) { exc(i) := i2h_exc(i/2) }
     }
@@ -187,7 +238,7 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
     }
     // Narrowing leaves results in the low part of each source element.
     // FPConvPipe compacts those slots after this block.
-    when (s2_out_eew <= 1.U) {
+    if (!evuOnly) when (s2_out_eew <= 1.U) {
       val halfResults = Seq(s2i_out(0)(15,0), h2i_out(0)(15,0),
         s2i_out(1)(15,0), h2i_out(1)(15,0))
       out := VecInit(halfResults).asUInt
@@ -221,30 +272,44 @@ class FPConvPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) w
   val ctrl_truncating = rs1(2) && rs1(1)
   val ctrl_round_to_odd = rs1(0)
 
+  // EvuRvvMath.encode only emits signed I32 <-> FP32 and FP16 <-> FP32.
+  // Assert the boundary before pruning the other Saturn integer converters.
+  if (vParams.evuCommandSubset) when(io.pipe(0).valid) {
+    val op = io.pipe(0).bits
+    assert(((rs1 === 1.U || rs1 === 3.U) && op.rvs2_eew === 2.U && op.vd_eew === 2.U) ||
+      (rs1 === 12.U && op.rvs2_eew === 1.U && op.vd_eew === 2.U) ||
+      (rs1 === 20.U && op.rvs2_eew === 2.U && op.vd_eew === 1.U), "unsupported EVU FP conversion")
+  }
+
   val rvs2_data = io.pipe(0).bits.rvs2_data
   val vd_eew = io.pipe(0).bits.vd_eew
   val rvs2_eew = io.pipe(0).bits.rvs2_eew
 
-  val hi = (io.pipe(0).bits.eidx >> (dLenOffBits.U - vd_eew))(0)
-  val expanded_rvs2_data = narrow2_expand(rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W))), rvs2_eew,
-    hi, false.B).asUInt
+  val wordData = if (vParams.evuCommandSubset) rvs2_data else {
+    val hi = (io.pipe(0).bits.eidx >> (dLenOffBits.U - vd_eew))(0)
+    val expanded = narrow2_expand(rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W))), rvs2_eew, hi, false.B)
+    Mux(ctrl_widen, expanded.asUInt, rvs2_data)
+  }
 
   val conv_blocks = Seq.fill(dLen/64) { Module(new FPConvBlock) }
   conv_blocks.zipWithIndex.foreach { case (c,i) =>
     c.io.valid := io.pipe(0).valid
-    c.io.in := Mux(ctrl_widen,
-      expanded_rvs2_data,
-      rvs2_data)((i*64)+63,i*64)
+    c.io.in := wordData((i*64)+63,i*64)
+    c.io.halfPair.foreach { pair =>
+      val lo = i*32
+      val hi = lo + dLen/2
+      pair := Mux(io.pipe(0).bits.eidx(dLenOffBits-2), rvs2_data(hi+31,hi), rvs2_data(lo+31,lo))
+    }
 
     c.io.in_eew := rvs2_eew
     c.io.widen := ctrl_widen
     c.io.narrow := ctrl_narrow
-    c.io.signed := ctrl_signed
+    c.io.signed := vParams.evuCommandSubset.B || ctrl_signed
     c.io.frm := io.pipe(0).bits.frm
     c.io.i2f := ctrl_i2f
     c.io.f2i := ctrl_f2i
-    c.io.truncating := ctrl_truncating
-    c.io.rto := ctrl_round_to_odd
+    c.io.truncating := !vParams.evuCommandSubset.B && ctrl_truncating
+    c.io.rto := !vParams.evuCommandSubset.B && ctrl_round_to_odd
   }
 
   val out = Wire(UInt(dLen.W))

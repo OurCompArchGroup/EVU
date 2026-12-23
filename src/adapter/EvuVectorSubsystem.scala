@@ -31,10 +31,7 @@ class EvuVectorSubsystem(implicit p: Parameters)
     val reportHead = Option.when(vParams.externalCommandTags && vParams.diagnosticCounters)(
       Input(Valid(UInt(vParams.vatSz.W))))
     val scheduleRelease = Option.when(vParams.externalCommandTags)(Output(UInt((1 << vParams.vatSz).W)))
-    val setVxsat = Output(Bool())
-    val setFflags = Output(Valid(UInt(5.W)))
     val busy = Output(Bool())
-    val memoryStorePending = Output(Bool())
     val vrfPerf = Output(new VrfPerf)
     val executionPerf = Output(new EvuExecutionPerf)
     val debugVrf = Option.when(vParams.debugVrf)(Output(Vec(egsTotal, UInt(dLen.W))))
@@ -45,12 +42,38 @@ class EvuVectorSubsystem(implicit p: Parameters)
   private val vmu = Module(new VectorMemUnit(None))
   private val scalarArbiter = Module(new Arbiter(new ScalarWrite, 2))
 
-  dispatcher.io.issue <> io.issue
+  // In EvuTop, issue already owns a command ID and (for memory) a page
+  // context. Keep that identity with the decoded command through stalls.
+  // The subsystem reset also cancels these entries on a command flush.
+  private val dispatchPending = if (vParams.externalCommandTags) {
+    val dispatchQueue = Module(new Queue(new VectorIssueInst, 2, pipe = false, flow = false))
+    dispatchQueue.io.enq <> io.issue
+    dispatcher.io.issue <> dispatchQueue.io.deq
+    dispatchQueue.io.deq.valid
+  } else {
+    dispatcher.io.issue <> io.issue
+    false.B
+  }
   io.debugVrf.foreach(_ := backend.io.debugVrf.get)
   io.vrfPerf := backend.io.vrfPerf
   io.executionPerf := backend.io.executionPerf
   backend.io.dis <> dispatcher.io.dis
   vmu.io.enq <> dispatcher.io.mem
+  if (vParams.evuCommandSubset) {
+    // EvuSaturnMemory encodes only unmasked, single-field transfers. The
+    // same instruction bits carry arbitrary funct6/operand bits for ALU ops.
+    val mem = dispatcher.io.mem
+    when (mem.valid) {
+      assert(mem.bits.nf === 0.U && !mem.bits.whole_reg && mem.bits.vm)
+      assert(mem.bits.segstart === 0.U && mem.bits.segend === 0.U)
+      assert(!mem.bits.indexed && !mem.bits.fast_sg, "EVU memory does not consume an index stream")
+    }
+    vmu.io.enq.bits.nf := 0.U
+    vmu.io.enq.bits.whole_reg := false.B
+    vmu.io.enq.bits.vm := true.B
+    vmu.io.enq.bits.segstart := 0.U
+    vmu.io.enq.bits.segend := 0.U
+  }
 
   backend.io.vat_head := dispatcher.io.vat_head
   backend.io.vat_tail := dispatcher.io.vat_tail
@@ -63,35 +86,19 @@ class EvuVectorSubsystem(implicit p: Parameters)
   }.reduce(_ | _))
   io.completed := backend.io.vat_release
   io.completionVxsat := backend.io.completion_vxsat
-  io.completionVxsat(1) := false.B
+  io.completionVxsat(VatRelease.Store) := false.B
   io.completionFflags := backend.io.completion_fflags
-  // Slot 1 is the store-data VAT release. It remains available internally
-  // for scheduling, but an EVU Store completes only after the VMU drains it.
-  io.completed(1) := vmu.io.storeCompleted
-  io.completionFflags(1) := 0.U
+  // Store data releases its scheduling reservation here,
+  // but the command completes only after the VMU drains it.
+  io.completed(VatRelease.Store) := vmu.io.storeCompleted
+  io.completionFflags(VatRelease.Store) := 0.U
 
   backend.io.vmu <> vmu.io.vu
-  io.memoryStorePending := vmu.io.storePending
   io.dmem <> vmu.io.dmem
-
-  // Indexed/scatter-gather translation is deliberately outside the first
-  // HBL2 integration. Unit-stride and strided accesses use the VMU directly.
-  backend.io.index_access.valid := false.B
-  backend.io.index_access.vrs := 0.U
-  backend.io.index_access.eidx := 0.U
-  backend.io.index_access.eew := 0.U
-  backend.io.mask_access.valid := false.B
-  backend.io.mask_access.eidx := 0.U
-
-  vmu.io.scalar_check.addr := 0.U
-  vmu.io.scalar_check.size := 0.U
-  vmu.io.scalar_check.store := false.B
 
   scalarArbiter.io.in(0) <> backend.io.scalar_resp
   scalarArbiter.io.in(1) <> dispatcher.io.scalar_resp
   io.scalarResp <> scalarArbiter.io.out
 
-  io.setVxsat := backend.io.set_vxsat
-  io.setFflags := backend.io.set_fflags
-  io.busy := backend.io.busy || vmu.io.busy
+  io.busy := dispatchPending || backend.io.busy || vmu.io.busy
 }

@@ -42,10 +42,8 @@ class VectorMemMacroOp(implicit p: Parameters) extends CoreBundle()(p) with HasV
 // Bundle between VDQ and Backend
 class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams with HasVectorDecoderSignals {
   val conservativeMemoryOrdering = Bool()
-  val pc = UInt(vaddrBitsExtended.W)
   val bits = UInt(32.W)
   val vconfig = new VConfig
-  val fission_vl = Valid(UInt((1+log2Ceil(maxVLMax)).W))
 
   val vstart = UInt(log2Ceil(maxVLMax).W)
   val segstart = UInt(3.W)
@@ -76,13 +74,10 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   def rs1 = bits(19,15)
   def rs2 = bits(24,20)
   def rd  = bits(11,7)
-  def may_write_v0 = rd === 0.U && opcode =/= opcStore
   def funct3 = bits(14,12)
   def imm5 = bits(19,15)
   def imm5_sext = Cat(Fill(59, imm5(4)), imm5)
   def funct6 = bits(31,26)
-  def writes_xrf = !vmu && ((funct3 === OPMVV && opmf6 === OPMFunct6.wrxunary0) || (funct3 === OPFVV && opff6 === OPFFunct6.wrfunary0))
-  def writes_frf = !vmu && (funct3 === OPFVV)
   def sew = vconfig.vtype.vsew
 
   def isOpi = funct3.isOneOf(OPIVV, OPIVI, OPIVX)
@@ -97,10 +92,12 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
 class BackendIssueInst(implicit p: Parameters) extends VectorIssueInst()(p) {
   def extendsSource2: Bool = isOpm && opmf6 === OPMFunct6.xunary0 && rs1(4, 1) === 3.U
   def registerEmul(wide: Bool, narrow: Bool = false.B): UInt = {
-    val base = Mux(vconfig.vtype.vlmul_sign, -vconfig.vtype.vlmul_mag.zext,
-      vconfig.vtype.vlmul_mag.zext)
-    val exponent = base +& wide.asUInt.zext - narrow.asUInt.zext
-    Mux(exponent < 0.S, 0.U, exponent.asUInt)(2, 0)
+    // A fractional LMUL still fits in one register after doubling. For
+    // integer LMUL compute both neighbours before decoding the operand.
+    val mag = vconfig.vtype.vlmul_mag
+    val smaller = Mux(mag.orR, mag - 1.U, 0.U)
+    val adjusted = Mux(wide === narrow, mag, Mux(wide, mag +& 1.U, smaller))
+    Mux(vconfig.vtype.vlmul_sign && mag.orR, 0.U, adjusted)
   }
   val reduction = Bool()      // accumulates into vd[0]
   val scalar_to_vd0 = Bool()  // mv scalar to vd[0]
@@ -120,11 +117,14 @@ class BackendIssueInst(implicit p: Parameters) extends VectorIssueInst()(p) {
 }
 
 class IssueQueueInst(nSeqs: Int)(implicit p: Parameters) extends BackendIssueInst()(p) {
+  val vatLap = Bool()
   val seq = UInt(nSeqs.W)
 }
 
 class VectorPipeWriteReqIO(maxPipeDepth: Int)(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
+  // A request is an early claim. Only fire reserves a future bank cycle.
   val request = Output(Bool())
+  val retry = Output(Bool())
   val available = Input(Bool())
   val fire = Output(Bool())
   val bank_sel = Output(UInt(vParams.vrfBanking.W))
@@ -134,7 +134,6 @@ class VectorPipeWriteReqIO(maxPipeDepth: Int)(implicit p: Parameters) extends Co
 
 class VectorWrite(writeBits: Int)(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val eg = UInt(log2Ceil(32 * vLen / writeBits).W)
-  def bankId = vrfBank(eg)
   val data = UInt(writeBits.W)
   val mask = UInt(writeBits.W)
 }
@@ -152,7 +151,7 @@ class ByteMaskedVectorWrite(writeBits: Int)(implicit p: Parameters) extends Core
 }
 
 /** A buffered write remains a dependency until its physical 1RW bank commits it. */
-class VectorWriteHazard(implicit p: Parameters) extends PipeHazard(0) {
+class VectorWriteHazard(implicit p: Parameters) extends PipeHazard {
   val mask = UInt(dLen.W)
 }
 
@@ -165,29 +164,19 @@ class ScalarWrite extends Bundle {
 
 class VectorReadReq(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val eg = UInt(log2Ceil(egsTotal).W)
-  val oldest = Bool()
+  // Observation only; read grants are round robin within each class.
   val lastOperand = Bool()
+}
+
+class VectorReadHint(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
+  val eg = UInt(log2Ceil(egsTotal).W)
+  val canAdvance = Bool()
+  val advanceEg = UInt(log2Ceil(egsTotal).W) // second predicted read, possibly across an instruction boundary
 }
 
 class VectorReadIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val req = Decoupled(new VectorReadReq)
   val resp = Input(UInt(dLen.W))
-}
-
-class VectorIndexAccessIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
-  val ready = Output(Bool())
-  val valid = Input(Bool())
-  val vrs = Input(UInt(5.W))
-  val eidx = Input(UInt((1+log2Ceil(maxVLMax)).W))
-  val eew = Input(UInt(2.W))
-  val idx = Output(UInt(64.W))
-}
-
-class VectorMaskAccessIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
-  val ready = Output(Bool())
-  val valid = Input(Bool())
-  val eidx = Input(UInt((1+log2Ceil(maxVLMax)).W))
-  val mask = Output(Bool())
 }
 
 class MaskedByte(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
@@ -219,6 +208,7 @@ class ExecuteMicroOp(nFUs: Int)(implicit p: Parameters) extends CoreBundle()(p) 
 
   val use_zero_rvs2 = Bool()
   val use_slide_rvs2 = Bool()
+  val groupSlideOffset = UInt(dLenOffBits.W)
   def use_normal_rvs2 = !use_zero_rvs2 && !use_slide_rvs2
 
   val slide_data = UInt(dLen.W)
@@ -251,10 +241,6 @@ class ExecuteMicroOp(nFUs: Int)(implicit p: Parameters) extends CoreBundle()(p) 
   def opif6 = Mux(isOpi, OPIFunct6(funct6), OPIFunct6.illegal)
   def opff6 = Mux(isOpf, OPFFunct6(funct6), OPFFunct6.illegal)
 
-  def vd_eew8  = vd_eew === 0.U
-  def vd_eew16 = vd_eew === 1.U
-  def vd_eew32 = vd_eew === 2.U
-
   val funct6 = UInt(6.W)
   val rs1 = UInt(5.W)
   val rs2 = UInt(5.W)
@@ -282,7 +268,7 @@ class ExecuteMicroOpWithData(nFUs: Int)(implicit p: Parameters) extends ExecuteM
   val rvd_elem  = UInt(32.W)
 }
 
-/** Control carried with a block-pack product through the MX conversion latency. */
+/** Control carried with a block-pack product through the shared conversion pipe. */
 class BlockPackMetadata(egBits: Int) extends Bundle {
   val destinationEg = UInt(egBits.W)
   val slot = UInt(3.W)
@@ -292,6 +278,7 @@ class BlockPackMetadata(egBits: Int) extends Bundle {
 /** FMA-to-converter transaction for one 16-element FP32 block. */
 class BlockPackInputToken(dLen: Int, egBits: Int) extends Bundle {
   val product = UInt(dLen.W)
+  val keep = Bool()
   val destinationEg = UInt(egBits.W)
   val slot = UInt(3.W)
   val productFlags = UInt(5.W)
@@ -342,7 +329,7 @@ class SpecialMicroOpWithData(implicit p: Parameters) extends SpecialMicroOp {
   val rvs2_data = UInt(dLen.W)
 }
 
-class PipeHazard(pipe_depth: Int)(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
+class PipeHazard(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val eg = UInt(log2Ceil(egsTotal).W)
   val vat = UInt(vParams.vatSz.W)
   def eg_oh = UIntToOH(eg)
@@ -363,12 +350,12 @@ object EvuIdleHazards {
 }
 
 object EvuFuPerf {
-  val names = Seq("fp_fma", "fp_cmp", "fp_exp", "fp_xx8", "fp_mxfp", "int", "fp_div")
+  val names = Seq("fp_fma", "fp_cmp", "fp_exp") ++ LowpPath.names ++ Seq("int", "fp_div")
 }
 
 object EvuDispatchPerf {
   val names = Seq("load", "store", "special", "int", "fp_fma", "fp_cmp", "fp_exp",
-    "fp_div", "fp_conv", "fp_xx8", "fp_mxfp")
+    "fp_div", "fp_conv") ++ LowpPath.names
 }
 
 object EvuSumLookahead {
@@ -465,6 +452,7 @@ class SequencerHazard(implicit p: Parameters) extends CoreBundle()(p) with HasVe
 
 class InstructionHazard(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val vat = UInt(vParams.vatSz.W)
+  val vatLap = Bool()
   val rintent = UInt(32.W)
   val wintent = UInt(32.W)
 }

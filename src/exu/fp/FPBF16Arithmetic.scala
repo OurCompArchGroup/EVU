@@ -8,7 +8,7 @@ import xiangshan.evu.insns.VectorInstruction
 import yunsuan.vector.lowparith.BF16Arithmetic
 
 case object FPBF16ArithmeticFactory extends FunctionalUnitFactory {
-  val latency = 2
+  val latency = 1 + 2 // EXU operand register, then BF16Arithmetic
   def insns: Seq[VectorInstruction] = EvuLowPrecision.entries.filter(_.bf16Arithmetic)
     .map(e => new LowPrecisionInstruction(e).pipelined(latency))
   def generate(implicit p: Parameters): FPBF16Arithmetic = new FPBF16Arithmetic
@@ -20,10 +20,10 @@ case object FPBF16ArithmeticFactory extends FunctionalUnitFactory {
 class FPBF16Arithmetic(implicit p: Parameters) extends PipelinedFunctionalUnit(FPBF16ArithmeticFactory.latency) {
   require(dLen % 16 == 0)
   private val lanes = dLen / 16
-  private val op = io.iss.op
+  private val op = io.pipe(0).bits
   private val core = Module(new BF16Arithmetic(lanes, op.wvd_eg.getWidth))
   core.io.flush := reset.asBool // The EVU backend includes command flush in Saturn's reset.
-  core.io.in.valid := io.iss.valid
+  core.io.in.valid := io.pipe(0).valid
   core.io.in.bits.a := op.rvs2_data.asTypeOf(Vec(lanes, UInt(16.W)))
   core.io.in.bits.b := op.rvs1_data.asTypeOf(Vec(lanes, UInt(16.W)))
   core.io.in.bits.mul := op.funct6 === EvuLowPrecision.bf16MulFunct6.U

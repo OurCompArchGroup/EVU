@@ -64,24 +64,7 @@ object EvuOpcode {
   val ZExt2 = 0x6c.U(8.W)
   val SExt2 = 0x6d.U(8.W)
   val NSrlImm = 0x6e.U(8.W)
-  val CvtI8F32 = 0x70.U(8.W)
-  val CvtE4M3F32 = 0x71.U(8.W)
-  val CvtE5M2F32 = 0x72.U(8.W)
-  val CvtF32E4M3 = 0x73.U(8.W)
-  val CvtMXFP8F32 = 0x74.U(8.W)
-  val CvtMXFP4F32 = 0x75.U(8.W)
-  val CvtU8F32 = 0x27.U(8.W)
-  val CvtF32I8 = 0x28.U(8.W)
-  val CvtF32U8 = 0x29.U(8.W)
-  val CvtE2M1F32 = 0x2a.U(8.W)
-  val CvtF32E5M2 = 0x2b.U(8.W)
-  val CvtF32E2M1 = 0x2c.U(8.W)
-  val CvtBF16F32 = 0x2d.U(8.W)
-  val CvtF32BF16 = 0x2e.U(8.W)
-  val CvtMXE5M2F32 = 0x78.U(8.W)
-  val CvtF32MXE4M3 = 0x79.U(8.W)
-  val CvtF32MXE5M2 = 0x7a.U(8.W)
-  val CvtF32MXFP4 = 0x7b.U(8.W)
+  // Packed conversion opcodes are defined once in EvuLowPrecision.entries.
   // Retired fixed-point QuantToCute (0x4c) and SETCFG (0x4e) are reserved.
   // Retired VRF quantization opcode 0x4f remains reserved.
 }
@@ -124,30 +107,35 @@ class EvuControlSequencer(p: EvuParams) extends Module {
   val io = IO(new EvuControlSequencerIO(p))
 
   private val active = RegInit(false.B)
-  private val cmdReg = Reg(new EvuCommand(p))
-
-  private val immediateDone = cmdReg.opcode === EvuOpcode.SetVli || cmdReg.opcode === EvuOpcode.SetVl
-  private val completionDone = active && immediateDone
+  // EvuTop applies VTYPE on acceptance. Only identity travels to completion.
+  private val identity = Reg(new EvuCommandIdentity)
+  private val jobId = Reg(chiselTypeOf(io.command.bits.jobId))
 
   io.command.ready := !active && !io.flush
   when(io.command.fire) {
-    cmdReg := io.command.bits
+    val cmd = io.command.bits
+    assert(cmd.opcode === EvuOpcode.SetVli || cmd.opcode === EvuOpcode.SetVl)
+    identity.pc := cmd.pc
+    identity.opcode := cmd.opcode
+    identity.vd := cmd.vd
+    identity.epoch := cmd.epoch
+    jobId := cmd.jobId
     active := true.B
   }
 
-  io.completion.valid := completionDone && !io.flush
-  io.completion.bits.pc := cmdReg.pc
+  io.completion.valid := active && !io.flush
+  io.completion.bits.pc := identity.pc
   io.completion.bits.tval := 0.U
   io.completion.bits.tvalValid := false.B
-  io.completion.bits.opcode := cmdReg.opcode
-  io.completion.bits.vd := cmdReg.vd
+  io.completion.bits.opcode := identity.opcode
+  io.completion.bits.vd := identity.vd
   io.completion.bits.exception := false.B
   io.completion.bits.fflags := 0.U
   io.completion.bits.vxsat := false.B
-  io.completion.bits.dirtyVs := cmdReg.opcode === EvuOpcode.SetVli || cmdReg.opcode === EvuOpcode.SetVl
+  io.completion.bits.dirtyVs := true.B
   io.completion.bits.cause := EvuFault.None
-  io.completion.bits.jobId := cmdReg.jobId
-  io.completion.bits.epoch := cmdReg.epoch
+  io.completion.bits.jobId := jobId
+  io.completion.bits.epoch := identity.epoch
 
   when(io.completion.fire) {
     active := false.B
@@ -156,5 +144,5 @@ class EvuControlSequencer(p: EvuParams) extends Module {
     active := false.B
   }
 
-  io.busy := active || io.command.valid || io.completion.valid
+  io.busy := active || io.command.valid
 }

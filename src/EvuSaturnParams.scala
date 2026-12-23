@@ -26,13 +26,13 @@ object EvuSaturnParams {
     vrfBanking = ep.vrfBanks,
     debugVrf = debugVrf,
     diagnosticCounters = diagnosticCounters,
-    externalConversionOperands = true,
-    enableChaining = true,
-    enableOOO = true,
-    pipelinedVatClear = true,
+    evuCommandSubset = true,
     issStructure = if (ep.splitFpIssue) VectorIssueStructure.SplitFP else VectorParams.lgvParams.issStructure,
     reductionContexts = ep.reductionContexts,
     fmaOrdinaryContexts = ep.fmaOrdinaryContexts,
+    // Register the full-width product + aligned C before HardFloat postMul.
+    // The split PACK path adds three more stages (return slot 7).
+    fmaPipeDepth = if (ep.splitFpIssue) 5 else VectorParams.lgvParams.fmaPipeDepth,
     parallelFp32Div = ep.parallelFp32Div,
     interleaveReductions = ep.interleaveReductions,
     fp32MinMaxTree = ep.fp32MinMaxTree,

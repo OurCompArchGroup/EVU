@@ -8,20 +8,23 @@ import yunsuan.VfexpType
 import yunsuan.vector.{VfExp2Pipe, VfExp2_EVU}
 
 case object VFExp2Factory extends FunctionalUnitFactory {
-  def insns = FEXP2_V.restrictSEW(1, 2).map(_.pipelined(VfExp2Pipe.latency))
+  val latency = 1 + VfExp2Pipe.latency
+  def insns = FEXP2_V.restrictSEW(1, 2).map(_.pipelined(latency))
   def generate(implicit p: Parameters) = new VFExp2FU
 }
 
-class VFExp2FU(implicit p: Parameters) extends PipelinedFunctionalUnit(VfExp2Pipe.latency) {
+class VFExp2FU(implicit p: Parameters) extends PipelinedFunctionalUnit(VFExp2Factory.latency) {
   require(dLen % 64 == 0)
 
+  // Start range reduction after the EXU operand register, off the VRF mux.
+  val input = io.pipe(0)
   val units = Seq.fill(dLen / 64)(Module(new VfExp2_EVU(64)))
   for ((unit, i) <- units.zipWithIndex) {
-    unit.io.fire := io.iss.valid
-    unit.io.src := io.iss.op.rvs2_data(64 * (i + 1) - 1, 64 * i)
+    unit.io.fire := input.valid
+    unit.io.src := input.bits.rvs2_data(64 * (i + 1) - 1, 64 * i)
     unit.io.opType := VfexpType.vfexp2
-    unit.io.sew := io.iss.op.rvs2_eew
-    unit.io.rm := io.iss.op.frm
+    unit.io.sew := input.bits.rvs2_eew
+    unit.io.rm := input.bits.frm
   }
 
   val out = io.pipe(depth - 1)

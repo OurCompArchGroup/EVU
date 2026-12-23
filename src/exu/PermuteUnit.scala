@@ -21,25 +21,31 @@ case object PermuteUnitFactory extends FunctionalUnitFactory {
   def generate(implicit p: Parameters) = new PermuteUnit()(p)
 }
 
-class PermuteUnit(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) {
-  val supported_insns = PermuteUnitFactory.insns
+// EvuSaturnSlide encodes VX, and EvuVectorBackend encodes VV/VI gathers.
+// None of them redirects a write to a different EG at execution time.
+case object EvuPermuteUnitFactory extends FunctionalUnitFactory {
+  def insns = Seq(SLIDEUP.VX, SLIDEDOWN.VX, RGATHER_VV, RGATHER_VI)
+    .flatMap(_.restrictSEW(0, 1, 2)).map(_.pipelined(1))
+  def generate(implicit p: Parameters) = new PermuteUnit(evuOnly = true)
+}
+
+class PermuteUnit(val evuOnly: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) {
+  val supported_insns = if (evuOnly) EvuPermuteUnitFactory.insns else PermuteUnitFactory.insns
 
   io.stall := false.B
 
   val wvd_reg = Reg(UInt(5.W))
   val result_reg = Reg(UInt(32.W))
 
-  val mvnrr = io.pipe(0).bits.funct3 === OPIVV && io.pipe(0).bits.opif6 === OPIFunct6.mvnrr
-  val compress = io.pipe(0).bits.opmf6 === OPMFunct6.compress
-  val rgatherei16 = io.pipe(0).bits.funct3 === OPIVV && io.pipe(0).bits.opif6 === OPIFunct6.rgatherei16
+  val mvnrr = !evuOnly.B && io.pipe(0).bits.funct3 === OPIVV && io.pipe(0).bits.opif6 === OPIFunct6.mvnrr
+  val compress = !evuOnly.B && io.pipe(0).bits.opmf6 === OPMFunct6.compress
+  val rgatherei16 = !evuOnly.B && io.pipe(0).bits.funct3 === OPIVV && io.pipe(0).bits.opif6 === OPIFunct6.rgatherei16
   val rgather = io.pipe(0).bits.opif6 === OPIFunct6.rgather || rgatherei16
 
 
-  val index_eew = Mux(rgatherei16, 1.U, io.pipe(0).bits.rvs2_eew)
   val elem_eidx = Mux(rgather, io.pipe(0).bits.rvs1_data, io.pipe(0).bits.eidx)
-  val elem = VecInit.tabulate(3)({sew =>
-    io.pipe(0).bits.rvs2_data.asTypeOf(Vec(dLenB >> sew, UInt((8 << sew).W)))(elem_eidx)
-  })(io.pipe(0).bits.rvs2_eew)
+  // The sequencer already selected the source EG; select only the element within it.
+  val elem = extractElem(io.pipe(0).bits.rvs2_data, io.pipe(0).bits.rvs2_eew, elem_eidx)
   val rgather_elem = Mux(io.pipe(0).bits.head || io.pipe(0).bits.funct3 === OPIVV, elem, result_reg)
   val splat = dLenSplat(Mux(compress, elem, rgather_elem), io.pipe(0).bits.rvs2_eew)
 
@@ -64,7 +70,7 @@ class PermuteUnit(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) 
 
 
   val slide_up = !io.pipe(0).bits.funct6(0)
-  val slide1 = !io.pipe(0).bits.isOpi
+  val slide1 = !evuOnly.B && !io.pipe(0).bits.isOpi
   val slide1up_mask = eewByteMask(io.pipe(0).bits.rvs2_eew)
   val slide1_mask = Mux(slide_up,
     Mux(io.pipe(0).bits.head, slide1up_mask, 0.U),
@@ -85,7 +91,11 @@ class PermuteUnit(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) 
     getEgId(compress_wvd, compress_eidx, io.pipe(0).bits.rvs2_eew, false.B),
     io.pipe(0).bits.wvd_eg)
   io.write.bits.mask := FillInterleaved(8, wmask)
+  val source = io.pipe(0).bits
+  val slideData = if (vParams.singleGroupSlide) {
+    VectorFastPaths.shiftGroup(source.rvs2_data, source.groupSlideOffset, source.rvs2_eew, slide_up, dLen)
+  } else source.rvs2_data
   io.write.bits.data := Mux(rgather || compress,
     splat,
-    (io.pipe(0).bits.rvs2_data & ~use_rvs1_mask) | (io.pipe(0).bits.rvs1_data & use_rvs1_mask))
+    (slideData & ~use_rvs1_mask) | (source.rvs1_data & use_rvs1_mask))
 }

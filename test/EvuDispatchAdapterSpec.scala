@@ -45,9 +45,12 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
     dut.io.flush.poke(false.B)
   }
 
+  private def source1(f7: Int): Int = if (f7 == 0x0f || f7 == 0x59) 0 else 17
+  private def source2(f7: Int): Int = if (Set(0x10, 0x11, 0x52, 0x53)(f7)) 0 else 31
+
   private def issue(dut: EvuDispatchAdapter, funct7: Int, sew: Int, custom: Int = 0x0b): Unit = {
-    val instr = (BigInt(funct7) << 25) | (BigInt(31) << 20) |
-      (BigInt(17) << 15) | (BigInt(sew) << 12) | (BigInt(23) << 7) | custom
+    val instr = (BigInt(funct7) << 25) | (BigInt(source2(funct7)) << 20) |
+      (BigInt(source1(funct7)) << 15) | (BigInt(sew) << 12) | (BigInt(23) << 7) | custom
     dut.io.in.bits.instr.poke(instr.U)
     dut.io.in.bits.base.poke("h123456789abcdef0".U)
     dut.io.in.bits.vl.poke(128.U)
@@ -63,7 +66,7 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
 
   private def streamCommand(dut: EvuDispatchAdapter, tag: Int): Unit = {
     val store = tag % 2 == 1
-    val instr = (BigInt(if (store) 0x11 else 0x01) << 25) | (BigInt(31) << 20) |
+    val instr = (BigInt(if (store) 0x11 else 0x01) << 25) | (BigInt(if (store) 0 else 31) << 20) |
       (BigInt(17) << 15) | (BigInt(2) << 12) | (BigInt(23) << 7) | 0x0b
     dut.io.in.bits.instr.poke(instr.U)
     dut.io.in.bits.pc.poke((BigInt(0x80000000L) + 4 * tag).U)
@@ -90,15 +93,12 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
     dut.io.out.bits.sew.expect(2.U)
     dut.io.out.bits.vd.expect(23.U)
     dut.io.out.bits.vs1.expect(17.U)
-    dut.io.out.bits.vs2.expect(31.U)
+    dut.io.out.bits.vs2.expect((if (store) 0 else 31).U)
     dut.io.out.bits.pc.expect((BigInt(0x80000000L) + 4 * tag).U)
     dut.io.out.bits.base.expect((BigInt(0x10000000L) + 64 * tag).U)
     dut.io.out.bits.vl.expect((16 + tag).U)
-    dut.io.out.bits.length.expect(ep.vlenBytes.U)
     dut.io.out.bits.aux.expect((tag & 31).U)
     dut.io.out.bits.stride.expect(0.S)
-    dut.io.out.bits.chain.expect(true.B)
-    dut.io.out.bits.write.expect(store.B)
     dut.io.out.bits.config.valid.expect(true.B)
     dut.io.out.bits.config.configured.expect((tag % 2 == 0).B)
     dut.io.out.bits.config.vl.expect((128 - tag).U)
@@ -219,16 +219,13 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
           dut.io.out.bits.opcode.expect(opcode)
           dut.io.out.bits.sew.expect(2.U)
           dut.io.out.bits.vd.expect(23.U)
-          dut.io.out.bits.vs1.expect(17.U)
-          dut.io.out.bits.vs2.expect(31.U)
+          dut.io.out.bits.vs1.expect(source1(funct7).U)
+          dut.io.out.bits.vs2.expect(source2(funct7).U)
           dut.io.out.bits.base.expect("h123456789abcdef0".U)
           dut.io.out.bits.vl.expect(128.U)
-          dut.io.out.bits.length.expect(512.U)
           dut.io.out.bits.stride.expect(0.S)
-          dut.io.out.bits.chain.expect(true.B)
           dut.io.out.bits.pageMap.enabled.expect((funct7 == 0x10 || funct7 == 0x11).B)
           dut.io.out.bits.pageMap.ppn(1).expect("h90000".U)
-          dut.io.out.bits.write.expect((funct7 == 0x11).B)
           dut.clock.step()
         }
         dut.io.out.ready.poke(true.B)
@@ -267,7 +264,6 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
       dut.io.out.bits.pageMap.enabled.expect(true.B)
       dut.io.out.bits.pageMap.base.expect(addr.U)
       dut.io.out.bits.pageMap.length.expect(4.U)
-      dut.io.out.bits.length.expect(ep.vlenBytes.U)
       enqueue(0x10, addr + 4, 0, 0)
       dut.io.out.valid.expect(true.B)
       dut.io.out.bits.opcode.expect(EvuOpcode.Load)
@@ -287,7 +283,6 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
         issue(dut, funct7, sew, custom)
         dut.io.out.valid.expect(true.B)
         dut.io.out.bits.opcode.expect(EvuOpcode.Invalid)
-        dut.io.out.bits.write.expect(false.B)
         dut.io.out.ready.poke(true.B)
         dut.clock.step()
         dut.io.out.ready.poke(false.B)

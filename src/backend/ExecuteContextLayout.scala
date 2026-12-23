@@ -12,6 +12,10 @@ case class ExecuteContextLayout(ordinary: Int, reductions: Int) {
 }
 
 object ExecuteContextLayout {
+  def forPath(name: String, ep: xiangshan.evu.EvuParams): ExecuteContextLayout =
+    apply(name, ep.splitFpIssue && ep.interleaveReductions && ep.reductionContexts > 1,
+      ep.fmaOrdinaryContexts, ep.reductionContexts)
+
   def apply(name: String, interleave: Boolean, ordinary: Int, reductions: Int): ExecuteContextLayout = {
     if (name == "int") ExecuteContextLayout(2, 0)
     else if (interleave && Set("fp_fma", "fp_cmp").contains(name)) {

@@ -37,7 +37,7 @@ class EvuLineMemoryIO(p: EvuParams) extends Bundle {
   * Partial stores require exclusive software ownership of the destination
   * lines against CPU/CUTE writers; the external read/modify/write is not atomic.
   */
-class EvuHbl2LineAdapter(p: EvuParams, alignedOnly: Boolean = false) extends Module {
+class EvuHbl2LineAdapter(p: EvuParams, coalescedLines: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val client = Flipped(new EvuLineMemoryIO(p))
     val memory = new EvuLineMemoryIO(p)
@@ -51,15 +51,15 @@ class EvuHbl2LineAdapter(p: EvuParams, alignedOnly: Boolean = false) extends Mod
   val states = RegInit(VecInit.fill(n)(idle))
   val addresses = Reg(Vec(n, UInt(64.W)))
   val writes = Reg(Vec(n, Bool()))
-  val second = if (alignedOnly) VecInit.fill(n)(false.B) else RegInit(VecInit.fill(n)(false.B))
-  val crosses = if (alignedOnly) VecInit.fill(n)(false.B) else Reg(Vec(n, Bool()))
+  val second = if (coalescedLines) VecInit.fill(n)(false.B) else RegInit(VecInit.fill(n)(false.B))
+  val crosses = if (coalescedLines) VecInit.fill(n)(false.B) else Reg(Vec(n, Bool()))
   val dropped = RegInit(VecInit.fill(n)(false.B))
   val lineData = Reg(Vec(n, UInt(512.W)))
   val errors = Reg(Vec(n, Bool()))
   val faults = Reg(Vec(n, chiselTypeOf(io.client.resp.bits.fault)))
   val incoming = io.client.req.bits
   val incomingBase = incoming.addr & ~63.U(64.W)
-  val incomingCrosses = if (alignedOnly) false.B else (incoming.addr(5, 0) +& incoming.bytes) > 64.U
+  val incomingCrosses = if (coalescedLines) false.B else (incoming.addr(5, 0) +& incoming.bytes) > 64.U
   val conflicts = (0 until n).map { i =>
     val base = addresses(i) & ~63.U(64.W)
     val overlap = incomingBase === base ||
@@ -68,7 +68,6 @@ class EvuHbl2LineAdapter(p: EvuParams, alignedOnly: Boolean = false) extends Mod
       (incomingCrosses && crosses(i) && incomingBase + 64.U === base + 64.U)
     states(i) =/= idle && (incoming.write || writes(i)) && overlap
   }.reduce(_ || _)
-  val canAccept = !io.flush && states(incoming.tag) === idle && !conflicts
   val skipWrite = incoming.write && !incoming.mask.orR
   when(io.client.req.fire) {
     assert(incoming.bytes > 0.U && incoming.bytes <= 64.U, "Invalid EVU logical memory size")
@@ -97,17 +96,19 @@ class EvuHbl2LineAdapter(p: EvuParams, alignedOnly: Boolean = false) extends Mod
   val finish = WireDefault(true.B)
   val complete = io.memory.resp.fire && !dropped(d.tag) && !io.flush
 
-  if (alignedOnly) {
-    // The coalescer has already aligned each Get and fully assembled each Put.
-    // Copy the payload to the outgoing queue at acceptance and keep only
-    // response ownership per tag.
-    outgoing.io.enq.valid := io.client.req.valid && canAccept && !skipWrite
+  if (coalescedLines) {
+    // The coalescer locks the physical line through the last Ack, and the
+    // tag router allocates only idle sources. Check both contracts without
+    // feeding the address, source or byte mask back to the VMU's ready path.
+    outgoing.io.enq.valid := io.client.req.valid && !io.flush && !skipWrite
     outgoing.io.enq.bits := incoming
     outgoing.io.enq.bits.data := Mux(incoming.write, incoming.data, 0.U)
     outgoing.io.enq.bits.mask := Mux(incoming.write, incoming.mask, Fill(64, 1.U(1.W)))
     outgoing.io.enq.bits.fullLineData := incoming.write
-    io.client.req.ready := canAccept && (skipWrite || outgoing.io.enq.ready)
+    io.client.req.ready := !io.flush && outgoing.io.enq.ready
     when(io.client.req.fire) {
+      assert(states(incoming.tag) === idle && !conflicts,
+        "Coalesced HBL2 request reused a source or an exclusively owned line")
       assert(incoming.addr(5, 0) === 0.U && incoming.bytes === 64.U &&
         (!incoming.write || skipWrite || incoming.fullLineData || incoming.mask.andR),
         "Aligned adapter requires full physical requests")
@@ -122,7 +123,7 @@ class EvuHbl2LineAdapter(p: EvuParams, alignedOnly: Boolean = false) extends Mod
     val crossingStoreData = Reg(Vec(n, UInt(512.W)))
     val incomingMasks = (Cat(0.U(64.W), incoming.mask) << incoming.addr(5, 0))(127, 0)
     val firstMask = incomingMasks(63, 0)
-    io.client.req.ready := canAccept
+    io.client.req.ready := !io.flush && states(incoming.tag) === idle && !conflicts
     when(io.client.req.fire) {
       second(incoming.tag) := false.B
       crosses(incoming.tag) := incomingCrosses

@@ -99,6 +99,68 @@ object EvuDispatchRequest {
   }
 }
 
+/** Ordinary vector-vector commands. One table owns the legal selectors,
+  * FP width class and the Saturn funct3/funct6 pair. The enums also contain
+  * a seven-bit illegal sentinel; only six-bit values go into instructions.
+  */
+private[evu] object EvuVvEncoding {
+  import xiangshan.evu.common.{OPIFunct6, OPMFunct6, OPFFunct6, VectorConsts}
+  private val opi = Seq(
+    EvuOpcode.Add -> OPIFunct6.add.litValue,
+    EvuOpcode.Sub -> OPIFunct6.sub.litValue,
+    EvuOpcode.And -> OPIFunct6.and.litValue,
+    EvuOpcode.Or -> OPIFunct6.or.litValue,
+    EvuOpcode.Xor -> OPIFunct6.xor.litValue,
+    EvuOpcode.Sll -> OPIFunct6.sll.litValue,
+    EvuOpcode.Srl -> OPIFunct6.srl.litValue,
+    EvuOpcode.Sra -> OPIFunct6.sra.litValue,
+    EvuOpcode.MinU -> OPIFunct6.minu.litValue,
+    EvuOpcode.Min -> OPIFunct6.min.litValue,
+    EvuOpcode.MaxU -> OPIFunct6.maxu.litValue,
+    EvuOpcode.Max -> OPIFunct6.max.litValue,
+    EvuOpcode.SatAdd -> OPIFunct6.sadd.litValue,
+    EvuOpcode.SatSub -> OPIFunct6.ssub.litValue,
+    EvuOpcode.Gather -> OPIFunct6.rgather.litValue)
+  private val opm = Seq(
+    EvuOpcode.Mul -> OPMFunct6.mul.litValue,
+    EvuOpcode.Mac -> OPMFunct6.macc.litValue,
+    EvuOpcode.ReduceSum -> OPMFunct6.redsum.litValue,
+    EvuOpcode.ReduceMax -> OPMFunct6.redmax.litValue,
+    EvuOpcode.ReduceMin -> OPMFunct6.redmin.litValue,
+    EvuOpcode.WAdd -> OPMFunct6.wadd.litValue,
+    EvuOpcode.WSub -> OPMFunct6.wsub.litValue,
+    EvuOpcode.WMul -> OPMFunct6.wmul.litValue,
+    EvuOpcode.ReduceAnd -> OPMFunct6.redand.litValue,
+    EvuOpcode.ReduceOr -> OPMFunct6.redor.litValue,
+    EvuOpcode.ReduceXor -> OPMFunct6.redxor.litValue)
+  private val opf = Seq(
+    EvuOpcode.FAdd -> OPFFunct6.fadd.litValue,
+    EvuOpcode.FSub -> OPFFunct6.fsub.litValue,
+    EvuOpcode.FMul -> OPFFunct6.fmul.litValue,
+    EvuOpcode.FMacc -> OPFFunct6.fmacc.litValue,
+    EvuOpcode.FDiv -> OPFFunct6.fdiv.litValue,
+    EvuOpcode.FMin -> OPFFunct6.fmin.litValue,
+    EvuOpcode.FMax -> OPFFunct6.fmax.litValue,
+    EvuOpcode.FReduceSum -> OPFFunct6.fredusum.litValue,
+    EvuOpcode.FReduceMin -> OPFFunct6.fredmin.litValue,
+    EvuOpcode.FReduceMax -> OPFFunct6.fredmax.litValue,
+    EvuOpcode.Exp2 -> OPFFunct6.funary1.litValue)
+  private val rows = Seq(opi -> VectorConsts.OPIVV, opm -> VectorConsts.OPMVV,
+    opf -> VectorConsts.OPFVV).flatMap { case (ops, f3) =>
+    ops.map { case (op, f6) =>
+      require(f6 < 64)
+      op -> ((f6 << 3) | f3.litValue).U(9.W)
+    }
+  }
+  val operations = rows.map(_._1)
+  require(operations.map(_.litValue).distinct.size == operations.size)
+  def floating(op: UInt): Bool = opf.map(_._1 === op).reduce(_ || _)
+  def decode(op: UInt): (Bool, UInt) = {
+    val hits = operations.map(_ === op)
+    (hits.reduce(_ || _), Mux1H(hits, rows.map(_._2)))
+  }
+}
+
 object EvuIsa {
   // New FP32 forms reuse the original arithmetic opcodes internally. aux[6]
   // selects element zero and aux[5] a VRF scalar source.
@@ -139,14 +201,18 @@ object EvuIsa {
 
   def supportsElementWidth(opcode: UInt, sew: UInt): Bool = {
     val widening = opcode === EvuOpcode.WAdd || opcode === EvuOpcode.WSub || opcode === EvuOpcode.WMul
-    val fp = Seq(EvuOpcode.FAdd, EvuOpcode.FSub, EvuOpcode.FMul, EvuOpcode.FMacc,
-      EvuOpcode.FDiv, EvuOpcode.FMin, EvuOpcode.FMax, EvuOpcode.FReduceSum,
-      EvuOpcode.FReduceMin, EvuOpcode.FReduceMax, EvuOpcode.Exp2).map(opcode === _).reduce(_ || _)
-    val exp2Width = !fp || sew === 1.U || sew === 2.U
+    val fpWidth = !EvuVvEncoding.floating(opcode) || sew === 1.U || sew === 2.U
     Mux(EvuLowPrecision.contains(opcode) || EvuBlock.contains(opcode) || EvuNative.contains(opcode), sew === 2.U,
       Mux(EvuRvvMath.contains(opcode), EvuRvvMath.validWidth(opcode, sew),
       (!isScalarForm(opcode) || sew === 2.U) &&
-        sew <= maxSupportedSew.U && (!widening || sew < maxSupportedSew.U) && exp2Width))
+        sew <= maxSupportedSew.U && (!widening || sew < maxSupportedSew.U) && fpWidth))
+  }
+
+  // Shared by scalar preflight and the dispatch adapter, including E0 forms.
+  def reservedOperandsValid(instr: UInt): Bool = {
+    val op = canonical(instr(31, 25))
+    (op =/= exp2 || instr(19, 15) === 0.U) &&
+      (!(op === load || op === store) || instr(24, 20) === 0.U)
   }
 
   /** Register groups must be checked before the custom command retires. */
@@ -158,20 +224,19 @@ object EvuIsa {
     val widening = op === wadd || op === wsub || op === wmul
     val reduction = Seq(reduceSum, reduceMax, reduceMin, reduceAnd, reduceOr,
       reduceXor, freduceSum, freduceMin, freduceMax).map(op === _).reduce(_ || _)
-    val count = Mux(lmul(2), 1.U(5.W), (1.U(5.W) << lmul(1, 0))(4, 0))
-    val destCount = Mux(reduction, 1.U, Mux(widening && !lmul(2), count << 1, count))
-    def aligned(reg: UInt, n: UInt): Bool =
-      n <= 8.U && (reg & (n - 1.U)) === 0.U && (reg +& n) <= 32.U
+    import EvuRvvMath.{alignedGroup, doubledRegisters, registers}
+    val count = registers(lmul)
+    val destCount = Mux(reduction, 1.U, Mux(widening, doubledRegisters(lmul), count))
     val dest = instr(11, 7)
     val src1 = instr(19, 15)
     val src2 = instr(24, 20)
-    Mux(EvuBlock.contains(op), lmul === 0.U && (op === EvuBlock.Pack || (dest =/= src2 && src1 < 4.U)),
+    reservedOperandsValid(instr) && Mux(EvuBlock.contains(op), lmul === 0.U && (op === EvuBlock.Pack || (dest =/= src2 && src1 < 4.U)),
     Mux(isSlide(op), EvuSaturnSlide.validGroups(op, dest, src2, lmul),
     Mux(EvuLowPrecision.contains(op), EvuLowPrecision.validGroups(op, dest, src1, src2, lmul),
     (!isScalarForm(rawOp) || lmul === 0.U) && Mux(EvuRvvMath.contains(op),
-      EvuRvvMath.validGroups(op, dest, src1, src2, lmul), (control || Mux(memory, aligned(dest, count),
-      aligned(dest, destCount) && aligned(src2, count) &&
-        (op === exp2 || op === gatherImm || aligned(src1, Mux(reduction, 1.U, count)))))))))
+      EvuRvvMath.validGroups(op, dest, src1, src2, lmul), (control || Mux(memory, alignedGroup(dest, count),
+      alignedGroup(dest, destCount) && alignedGroup(src2, count) &&
+        (op === exp2 || op === gatherImm || alignedGroup(src1, Mux(reduction, 1.U, count)))))))))
   }
 
   val custom0 = "b0001011".U(7.W)
@@ -266,93 +331,62 @@ class EvuDispatchAdapter(p: EvuParams) extends Module {
     val flush = Input(Bool())
   })
 
-  // Two entries permit simultaneous enqueue/dequeue without coupling ready paths.
-  val buffered = Queue(io.in, 2, pipe = false, flow = false, flush = Some(io.flush))
+  // Decode on enqueue. The scoreboard consumes a registered opcode, without
+  // the instruction mux, canonicalization and legality cone in front of it.
+  val decoded = Wire(Decoupled(new Bundle {
+    val request = chiselTypeOf(io.in.bits)
+    val opcode = chiselTypeOf(io.out.bits.opcode)
+  }))
+  decoded.valid := io.in.valid
+  decoded.bits.request := io.in.bits
+  io.in.ready := decoded.ready
+  val buffered = Queue(decoded, 2, pipe = false, flow = false, flush = Some(io.flush))
   io.out.valid   := buffered.valid && !io.flush
   io.out.bits    := 0.U.asTypeOf(new EvuCommand(p))
   buffered.ready := io.out.ready && !io.flush
 
-  val instr = buffered.bits.instr
+  val instr = io.in.bits.instr
   val rawF7 = instr(31, 25)
   val f7 = EvuIsa.canonical(rawF7)
-  // All EVU operations use a custom opcode and funct7 operation selector.
-  // funct3 is copied to sew below, matching the RISC-V convention.
-  val opcode = MuxLookup(f7, EvuOpcode.Invalid)(Seq(
-    EvuIsa.add    -> EvuOpcode.Add,
-    EvuIsa.sub    -> EvuOpcode.Sub,
-    EvuIsa.and    -> EvuOpcode.And,
-    EvuIsa.or     -> EvuOpcode.Or,
-    EvuIsa.xor    -> EvuOpcode.Xor,
-    EvuIsa.mul    -> EvuOpcode.Mul,
-    EvuIsa.mac    -> EvuOpcode.Mac,
-    EvuIsa.reduceSum -> EvuOpcode.ReduceSum,
-    EvuIsa.reduceMax -> EvuOpcode.ReduceMax,
-    EvuIsa.reduceMin -> EvuOpcode.ReduceMin,
-    EvuIsa.exp2 -> EvuOpcode.Exp2,
-    EvuIsa.sll -> EvuOpcode.Sll,
-    EvuIsa.srl -> EvuOpcode.Srl,
-    EvuIsa.sra -> EvuOpcode.Sra,
-    EvuIsa.min -> EvuOpcode.Min,
-    EvuIsa.max -> EvuOpcode.Max,
-    EvuIsa.minu -> EvuOpcode.MinU,
-    EvuIsa.maxu -> EvuOpcode.MaxU,
-    EvuIsa.fadd -> EvuOpcode.FAdd,
-    EvuIsa.fsub -> EvuOpcode.FSub,
-    EvuIsa.fmul -> EvuOpcode.FMul,
-    EvuIsa.fmacc -> EvuOpcode.FMacc,
-    EvuIsa.fdiv -> EvuOpcode.FDiv,
-    EvuIsa.fmin -> EvuOpcode.FMin,
-    EvuIsa.fmax -> EvuOpcode.FMax,
-    EvuIsa.freduceSum -> EvuOpcode.FReduceSum,
-    EvuIsa.wadd -> EvuOpcode.WAdd,
-    EvuIsa.wsub -> EvuOpcode.WSub,
-    EvuIsa.wmul -> EvuOpcode.WMul,
-    EvuIsa.satAdd -> EvuOpcode.SatAdd,
-    EvuIsa.satSub -> EvuOpcode.SatSub,
-    EvuIsa.slideUp -> EvuOpcode.SlideUp,
-    EvuIsa.slideDown -> EvuOpcode.SlideDown,
-    EvuIsa.reduceAnd -> EvuOpcode.ReduceAnd,
-    EvuIsa.reduceOr -> EvuOpcode.ReduceOr,
-    EvuIsa.reduceXor -> EvuOpcode.ReduceXor,
-    EvuIsa.freduceMin -> EvuOpcode.FReduceMin,
-    EvuIsa.freduceMax -> EvuOpcode.FReduceMax,
-    EvuIsa.load   -> EvuOpcode.Load,
-    EvuIsa.store  -> EvuOpcode.Store,
-    EvuIsa.setvli -> EvuOpcode.SetVli,
-    EvuIsa.setvl -> EvuOpcode.SetVl,
-    EvuIsa.gather -> EvuOpcode.Gather,
-    EvuIsa.gatherImm -> EvuOpcode.GatherImm
-  ) ++ (EvuRvvMath.operations ++ EvuLowPrecision.operations ++ Seq(EvuBlock.Amax, EvuBlock.Pack, EvuNative.opcode.U(8.W))).map(op => op(6, 0) -> op))
+  // Scalar aliases have already been canonicalized. A listed funct7 is
+  // exactly the zero-extended command opcode; holes must remain illegal.
+  private val selectors = EvuVvEncoding.operations ++ EvuRvvMath.operations ++
+    EvuLowPrecision.operations ++ Seq(EvuOpcode.SlideUp, EvuOpcode.SlideDown,
+      EvuOpcode.GatherImm, EvuOpcode.Load, EvuOpcode.Store, EvuOpcode.SetVli,
+      EvuOpcode.SetVl, EvuBlock.Amax, EvuBlock.Pack, EvuNative.opcode.U(8.W))
+  require(selectors.forall(_.litValue < 128) && selectors.map(_.litValue).distinct.size == selectors.size)
+  val opcode = Mux(selectors.map(f7 === _).reduce(_ || _), f7.pad(8), EvuOpcode.Invalid)
   val supportedSew = EvuIsa.supportsElementWidth(opcode, EvuIsa.sew(instr))
   val controlOp = opcode === EvuOpcode.SetVli || opcode === EvuOpcode.SetVl
-  val legal = EvuIsa.isCustom(instr) && opcode =/= EvuOpcode.Invalid && (supportedSew || controlOp) &&
+  val legal = EvuIsa.isCustom(instr) && EvuIsa.reservedOperandsValid(instr) &&
+    opcode =/= EvuOpcode.Invalid && (supportedSew || controlOp) &&
     (p.packedE4M3Product.B || opcode =/= EvuLowPrecision.packedProductOpcode.U) &&
     (f7 =/= EvuIsa.setvl || instr(14, 12) === 7.U) &&
     (!EvuIsa.isScalarForm(rawF7) || (p.scalarInstructions.B && EvuIsa.sew(instr) === 2.U)) &&
     (!(EvuRvvMath.unary(opcode) || EvuLowPrecision.unary(opcode)) || instr(19, 15) === 0.U)
 
-  io.out.bits.opcode := Mux(legal, opcode, EvuOpcode.Invalid)
-  io.out.bits.pc := buffered.bits.pc
-  io.out.bits.config := buffered.bits.config
-  io.out.bits.sew    := EvuIsa.sew(instr)
-  io.out.bits.vd     := instr(11, 7)(p.regIndexWidth - 1, 0)
-  io.out.bits.vs1    := instr(19, 15)(p.regIndexWidth - 1, 0)
-  io.out.bits.vs2    := instr(24, 20)(p.regIndexWidth - 1, 0)
-  io.out.bits.vl     := buffered.bits.vl
-  io.out.bits.base   := buffered.bits.base
+  decoded.bits.opcode := Mux(legal, opcode, EvuOpcode.Invalid)
+  val request = buffered.bits.request
+  val queuedF7 = request.instr(31, 25)
+  io.out.bits.opcode := buffered.bits.opcode
+  io.out.bits.pc := request.pc
+  io.out.bits.config := request.config
+  io.out.bits.sew    := EvuIsa.sew(request.instr)
+  io.out.bits.vd     := request.instr(11, 7)(p.regIndexWidth - 1, 0)
+  io.out.bits.vs1    := request.instr(19, 15)(p.regIndexWidth - 1, 0)
+  io.out.bits.vs2    := request.instr(24, 20)(p.regIndexWidth - 1, 0)
+  io.out.bits.vl     := request.vl
+  io.out.bits.base   := request.base
   io.out.bits.stride := 0.S
-  io.out.bits.length := p.vlenBytes.U
-  io.out.bits.aux    := buffered.bits.aux |
-    Mux(EvuIsa.isElementZero(rawF7), 0x40.U, 0.U) |
-    Mux(EvuIsa.isScalarSource(rawF7), 0x20.U, 0.U)
-  io.out.bits.write  := legal && opcode === EvuOpcode.Store
-  io.out.bits.chain  := true.B
+  io.out.bits.aux    := request.aux |
+    Mux(EvuIsa.isElementZero(queuedF7), 0x40.U, 0.U) |
+    Mux(EvuIsa.isScalarSource(queuedF7), 0x20.U, 0.U)
   io.out.bits.jobId  := 0.U
   io.out.bits.epoch  := 0.U
-  val pages = buffered.bits.pageMap
+  val pages = request.pageMap
   io.out.bits.pageMap.enabled := pages.enabled
   // The translator only uses this address for an enabled map.
-  io.out.bits.pageMap.base := buffered.bits.base
+  io.out.bits.pageMap.base := request.base
   io.out.bits.pageMap.length := pages.length
   io.out.bits.pageMap.ppn := pages.ppn
 }

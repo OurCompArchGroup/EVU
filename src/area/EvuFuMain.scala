@@ -9,7 +9,7 @@ import xiangshan.evu.adapter.EvuVectorParameters
 import xiangshan.evu.common.VectorParams
 import xiangshan.evu.exu._
 
-/** Native FU export. Separate directories disambiguate the three FPLowPrecisionFU variants. */
+/** Native FU export. Separate directories disambiguate the conversion hosts. */
 object EvuFuMain {
   def vectorParams(ep: EvuParams): VectorParams = EvuSynthesisConfig.vectorParams(ep)
 
@@ -18,32 +18,27 @@ object EvuFuMain {
     val named = factories.map { f =>
       val name = f match {
         case IntegerPipeFactory              => "IntegerPipe"
-        case ShiftPipeFactory                => "ShiftPipe"
+        case ShiftPipeFactory | EvuShiftPipeFactory => "ShiftPipe"
         case BitwisePipeFactory              => "BitwisePipe"
         case _: MaskUnitFactory              => "MaskUnit"
         case BitmanipPipeFactory             => "BitmanipPipe"
-        case PermuteUnitFactory              => "PermuteUnit"
-        case IntegerMultiplyFactory(_, true) => "SegmentedMultiplyPipe"
-        case SplitFMAFactory(_, true)        => "FPFMAPipe"
+        case PermuteUnitFactory | EvuPermuteUnitFactory => "PermuteUnit"
+        case IntegerMultiplyFactory(_, true, _) => "SegmentedMultiplyPipe"
+        case SplitFMAFactory(_, true, _)     => "FPFMAPipe"
         case FPCmpFactory                    => "FPCompPipe"
         case VFExp2Factory                   => "VFExp2FU"
         case FPConvFactory                   => "FPConvPipe"
         case SIMDFPDivSqrtFactory             => "FPDivSqrt"
-        case FPXX8Factory                    => "FPXX8Pipe"
-        case FPMXFPFactory                   => "FPMXFPPipe"
-        case FPBF16ConvertFactory            => "FPBF16Pipe"
-        case FPBF16ArithmeticFactory         => "FPBF16ArithmeticPipe"
-        case FPMatrixBlockDotFactory            => "FPMatrixBlockDot"
-        case FPMatrixOperandFactory          => "FPMatrixOperand"
+        case cvt: FPConversionFactory        => cvt.rtlName
+        case FPBF16ArithmeticFactory         => "FPBF16Arithmetic"
+        case FPMatrixBlockDotFactory         => "FPMatrixBlockDot"
         case FPPackedE4M3ProductFactory      => "FPPackedE4M3Product"
         case other => throw new IllegalArgumentException(s"Review changed production FU configuration: $other")
       }
       name -> f
     }
-    val expected = 16 + (if (vp.matrixOperandFormats) 2 else 0) +
-      (if (vp.packedE4M3Product) 1 else 0)
-    require(named.size == expected && named.map(_._1).distinct.size == expected,
-      s"Expected $expected production FUs including the dedicated exp2 unit")
+    require(named.nonEmpty && named.map(_._1).distinct.size == named.size,
+      "Each installed FU must have its own export name")
     named
   }
 
@@ -54,16 +49,18 @@ object EvuFuMain {
     var target = "build/evu-fu/rtl"
     var selection = "all"
     var listOnly = false
+    var packed = false
     var remaining = args.toList
     while (remaining.nonEmpty) {
       remaining match {
+        case "--packed" :: tail => packed = true; remaining = tail
         case "--target-dir" :: value :: tail => target = value; remaining = tail
         case "--fu" :: value :: tail         => selection = value; remaining = tail
         case "--list" :: tail                => listOnly = true; remaining = tail
         case _ => throw new IllegalArgumentException(s"Unknown or incomplete FU export option: ${remaining.head}")
       }
     }
-    val ep = EvuParams(enable = true, enableDifftest = false)
+    val ep = EvuSynthesisConfig.parameters(packed)
     val vp = vectorParams(ep)
     val all = targets(vp)
     if (listOnly) { all.foreach { case (name, _) => println(name) }; return }
@@ -92,7 +89,7 @@ object EvuFuMain {
           case f: FPFMAPipe if f.blockPort => Seq("toPack_valid", "toPack_bits_product",
             "toPack_bits_destinationEg", "toPack_bits_slot", "toPack_bits_productFlags", "fromPack_valid",
             "fromPack_bits_packed", "fromPack_bits_destinationEg", "fromPack_bits_slot", "fromPack_bits_fflags")
-          case f: FPLowPrecisionFU if f.packInput.nonEmpty => Seq("packInput_valid", "packInput_bits_product",
+          case f: FPConversionPipe if f.packInput.nonEmpty => Seq("packInput_valid", "packInput_bits_product",
             "packInput_bits_destinationEg", "packInput_bits_slot", "packInput_bits_productFlags",
             "packResult_valid", "packResult_bits_packed", "packResult_bits_destinationEg",
             "packResult_bits_slot", "packResult_bits_fflags")

@@ -116,12 +116,28 @@ class EvuCommandTable(p: EvuParams, cpuOwnedPc: Boolean = false) extends Module 
     count := Mux(io.allocate.fire, count + 1.U, count - 1.U)
   }
 
-  // CPU reporting must not hold the internal oldest-reader priority behind a
+  // CPU reporting must not hold write reservation priority behind a
   // store whose data has left the VRF but whose physical Ack is still pending.
   val active = scheduleActive.asUInt
-  val beforeWrap = active & (~0.U(depth.W) << tail)
-  io.scheduleHead := Mux(active.orR,
-    Mux(beforeWrap.orR, PriorityEncoder(beforeWrap), PriorityEncoder(active)), tail)
+  // Keep the boundary in thermometer form. Only allocation moves it, so the
+  // live schedule decision needn't shift a mask by the binary tail first.
+  val allRows = ((BigInt(1) << depth) - 1).U(depth.W)
+  val atOrAfterTail = RegInit(allRows)
+  when(io.flush) { atOrAfterTail := allRows }
+    .elsewhen(io.allocate.fire) {
+      atOrAfterTail := Mux(tail === (depth-1).U, allRows, (atOrAfterTail << 1)(depth-1,0))
+    }
+  assert(atOrAfterTail === (allRows << tail)(depth-1,0))
+  // Resolve row offsets concurrently with the group priority. A row can be
+  // released this cycle without making CPU retirement part of this decision.
+  def firstRow(mask: UInt): UInt = if (depth <= 8) PriorityEncoder(mask) else {
+    val groups = (0 until depth by 4).map(i => mask(i+3,i))
+    val present = groups.map(_.orR)
+    Cat(PriorityEncoder(VecInit(present).asUInt), Mux1H(PriorityEncoderOH(VecInit(present).asUInt),
+      groups.map(g => PriorityEncoder(g))))
+  }
+  val beforeWrap = active & atOrAfterTail
+  io.scheduleHead := Mux(active.orR, Mux(beforeWrap.orR, firstRow(beforeWrap), firstRow(active)), tail)
   io.live := live
   io.completed := completed
   io.state := state

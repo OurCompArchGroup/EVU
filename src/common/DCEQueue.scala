@@ -2,22 +2,13 @@ package xiangshan.evu.common
 
 import chisel3._
 import chisel3.util._
-import org.chipsalliance.cde.config.Parameters
-import freechips.rocketchip.tile._
-import freechips.rocketchip.util._
-import freechips.rocketchip.rocket._
-import freechips.rocketchip.tilelink._
-import freechips.rocketchip.rocket.Instructions._
-
-class DCEQueue[T <: Data](
-  val gen:            T,
-  val entries:        Int,
-  val pipe:           Boolean = false,
-  val flow:           Boolean = false)(implicit val p: Parameters) extends Module {
-  require(entries > -1, "Queue must have non-negative number of entries")
-  require(entries != 0, "Use companion object Queue.apply for zero entries")
-
-  val io = IO(new QueueIO(gen, entries, false) {
+/** Registered FIFO with visible slots. IQ age capture relies on a full
+  * queue returning credit only after dequeue, never on the same edge. */
+class DCEQueue[T <: Data](gen: T, entries: Int) extends Module {
+  require(entries > 0)
+  val io = IO(new Bundle {
+    val enq = Flipped(Decoupled(gen))
+    val deq = Decoupled(gen)
     val peek = Output(Vec(entries, Valid(gen)))
   })
   val valids = RegInit(VecInit.fill(entries)(false.B))
@@ -28,27 +19,28 @@ class DCEQueue[T <: Data](
   val ptr_match = enq_ptr.value === deq_ptr.value
   val empty = ptr_match && !maybe_full
   val full = ptr_match && maybe_full
-  val do_enq = WireDefault(io.enq.fire)
-  val do_deq = WireDefault(io.deq.fire)
+
+  protected def successorIndex: UInt = Mux(deq_ptr.value === (entries - 1).U, 0.U, deq_ptr.value + 1.U)
 
   for (i <- 0 until entries) {
     io.peek(i).bits := ram(i)
     io.peek(i).valid := valids(i)
   }
 
-  when(do_deq) {
+  when(io.deq.fire) {
     deq_ptr.inc()
     valids(deq_ptr.value) := false.B
   }
 
-  when(do_enq) {
+  when(io.enq.fire) {
+    assert(!valids(enq_ptr.value), "IQ age capture requires an empty enqueue slot")
     ram(enq_ptr.value) := io.enq.bits
     valids(enq_ptr.value) := true.B
     enq_ptr.inc()
   }
 
-  when(do_enq =/= do_deq) {
-    maybe_full := do_enq
+  when(io.enq.fire =/= io.deq.fire) {
+    maybe_full := io.enq.fire
   }
 
   io.deq.valid := !empty
@@ -56,43 +48,21 @@ class DCEQueue[T <: Data](
 
   io.deq.bits := ram(deq_ptr.value)
 
-  if (flow) {
-    when(io.enq.valid) { io.deq.valid := true.B }
-    when(empty) {
-      io.deq.bits := io.enq.bits
-      do_deq := false.B
-      when(io.deq.ready) { do_enq := false.B }
-    }
-  }
-
-  if (pipe) {
-    when(io.deq.ready) { io.enq.ready := true.B }
-  }
-
-  val ptr_diff = enq_ptr.value - deq_ptr.value
-
-  if (isPow2(entries)) {
-    io.count := Mux(maybe_full && ptr_match, entries.U, 0.U) | ptr_diff
-  } else {
-    io.count := Mux(
-      ptr_match,
-      Mux(maybe_full, entries.asUInt, 0.U),
-      Mux(deq_ptr.value > enq_ptr.value, entries.asUInt + ptr_diff, ptr_diff)
-    )
-  }
 }
 
 /** On a second-entry dequeue, advance normally and carry the old head into its place. */
-class DispatchQueue[T <: Data](gen: T, depth: Int)(implicit p: Parameters)
+class DispatchQueue[T <: Data](gen: T, depth: Int)
     extends DCEQueue[T](gen, depth) {
   val second = IO(Output(Valid(chiselTypeOf(io.deq.bits))))
   val takeSecond = IO(Input(Bool()))
   if (depth > 1) {
-    val next = Mux(deq_ptr.value === (depth - 1).U, 0.U, deq_ptr.value + 1.U)
-    second.valid := io.count >= 2.U
+    val next = successorIndex
+    second.valid := valids(next)
     second.bits := ram(next)
-    when(io.deq.fire && takeSecond) {
-      assert(second.valid && (!do_enq || enq_ptr.value =/= next))
+    // SecondDispatch only commits a ready, independent second entry. Avoid
+    // routing the selected instruction through every IQ back to this write.
+    when(takeSecond) {
+      assert(io.deq.fire && second.valid && (!io.enq.fire || enq_ptr.value =/= next))
       ram(next) := io.deq.bits
     }
   } else {

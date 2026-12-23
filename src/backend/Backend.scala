@@ -3,6 +3,7 @@ package xiangshan.evu.backend
 import chisel3._
 import chisel3.util._
 import chisel3.experimental.dataview._
+import scala.collection.immutable.VectorMap
 import org.chipsalliance.cde.config._
 import freechips.rocketchip.tile._
 import freechips.rocketchip.util._
@@ -10,6 +11,9 @@ import xiangshan.evu.mem._
 import xiangshan.evu.exu._
 import xiangshan.evu.common._
 import xiangshan.evu.insns._
+
+/** Set to false to compare against the full forwarding network. */
+case object EvuCompactForwarding extends Field[Boolean](true)
 
 class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   val io = IO(new Bundle {
@@ -22,13 +26,9 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     val vrfPerf = Output(new VrfPerf)
     val executionPerf = Output(new EvuExecutionPerf)
 
-    val index_access = new VectorIndexAccessIO
-    val mask_access = new VectorMaskAccessIO
 
     val scalar_resp = Decoupled(new ScalarWrite)
 
-    val set_vxsat = Output(Bool())
-    val set_fflags = Output(Valid(UInt(5.W)))
 
     val vat_tail = Input(UInt(vParams.vatSz.W))
     val vat_head = Input(UInt(vParams.vatSz.W))
@@ -51,9 +51,6 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   // ====================================================================
   // Set up the dispatch queue, issue queues, sequencers, execution units
 
-  val vdq = Module(new DispatchQueue(new VectorIssueInst, vParams.vdqEntries))
-  vdq.io.enq <> io.dis
-
   val xissParams = vParams.issStructure.generate(vParams)
   val all_supported_insns = xissParams.map(_.insns).flatten
   val interleave = vParams.interleaveReductions && vParams.reductionContexts > 1
@@ -61,54 +58,65 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     ExecuteContextLayout(s.name, interleave, vParams.fmaOrdinaryContexts, vParams.reductionContexts)
   })
 
-  val vlissq = Module(new IssueQueue(vParams.vlissqEntries, 1))
-  val vsissq = Module(new IssueQueue(vParams.vsissqEntries, 1))
+  val vlissq = Module(new IssueQueue(vParams.vlissqEntries, 1, memoryStore = Some(false)))
+  val vsissq = Module(new IssueQueue(vParams.vsissqEntries, 1, memoryStore = Some(true)))
   val vpissq = Module(new IssueQueue(vParams.vpissqEntries, vParams.reductionContexts))
   val vxissqs = xissParams.zip(contextLayouts).map { case (q, layouts) =>
-    Module(new IssueQueue(q.depth, layouts.map(_.size).sum)).suggestName(s"vxissq_${q.name}")
+    val preview = q.depth > 0 && (vParams.crossInstructionPrefetch || q.seqs.exists(_.name == "fp_exp"))
+    Module(new IssueQueue(q.depth, layouts.map(_.size).sum, preview)).suggestName(s"vxissq_${q.name}")
   }
-  val dispatchChoice = Module(new SecondDispatch(xissParams))
-  dispatchChoice.io.head := vdq.io.deq.bits
-  dispatchChoice.io.second := vdq.second
-  dispatchChoice.io.ready := VecInit(vxissqs.map(_.io.enq.ready))
-  vdq.takeSecond := dispatchChoice.io.take && vParams.enableOOO.B
-  val dispatchInst = Mux(vdq.takeSecond, vdq.second.bits, vdq.io.deq.bits)
-
-  val vxus = xissParams.map(_.seqs.map(s => Module(new ExecutionUnit(s.fus, s.name)).suggestName(s"vxu${s.name}")))
+  val vxus = xissParams.zip(contextLayouts).map { case (q, layouts) => q.seqs.zip(layouts).map { case (s, layout) =>
+    Module(new ExecutionUnit(s.fus, s.name, primaryIntWiden = s.name == "int" && layout.size > 1))
+      .suggestName(s"vxu${s.name}")
+  }}
   val flat_vxus = vxus.flatten
-  flat_vxus.foreach(_.packIn.foreach(i => i := 0.U.asTypeOf(i)))
-  flat_vxus.filter(_.packOut.nonEmpty).foreach { fma =>
-    val cvt = flat_vxus.find(_.packIn.nonEmpty).get
-    cvt.packIn.get := fma.packOut.get
-    fma.packBack.get := cvt.packedOut.get
+  private val packSources = flat_vxus.filter(_.packOut.nonEmpty)
+  private val packSinks = flat_vxus.filter(_.packIn.nonEmpty)
+  require(packSources.isEmpty || (packSources.size == 1 && packSinks.size == 1),
+    "PACK requires exactly one FMA producer and one conversion pipe")
+  packSinks.foreach { cvt =>
+    packSources.headOption match {
+      case Some(fma) =>
+        cvt.packIn.get := fma.packOut.get
+        fma.packBack.get := cvt.packedOut.get
+      case None => cvt.packIn.get := 0.U.asTypeOf(cvt.packIn.get)
+    }
   }
-  val forwardingNames = Set("fp_fma", "fp_cmp", "fp_exp") ++
-    (if (vParams.extendedResultForwarding) Set("int", "fp_div", "fp_conv", "fp_xx8", "fp_mxfp", "fp_bf16") else Set.empty[String])
+  // Split EVU reads recent committed rows for INT, FMA and store operands.
+  private val compactForwarding = p(EvuCompactForwarding) && vParams.extendedResultForwarding &&
+    vParams.issStructure == VectorIssueStructure.SplitFP
+  val forwardingNames = if (compactForwarding) Set("int", "fp_fma") else Set("fp_fma", "fp_cmp", "fp_exp") ++
+    (if (vParams.extendedResultForwarding) Set("int", "fp_div", "fp_conv") ++ LowpPath.names else Set.empty[String])
   val maxPipeDepth = flat_vxus.map(_.maxPipeDepth).max
 
   val vls = Module(new LoadSequencer)
   val vss = Module(new StoreSequencer(resultForwarding = true))
-  val directSumLoad = dLen == 512 && xissParams.flatMap(_.seqs).count(_.name == "fp_fma") == 1
   val reductionSeqs = (0 until vParams.reductionContexts).map { i =>
-    Module(new SpecialSequencer(all_supported_insns, i, vParams.reductionContexts, interleave, directSumLoad)).suggestName(s"vps$i")
+    Module(new SpecialSequencer(all_supported_insns, i, vParams.reductionContexts, interleave)).suggestName(s"vps$i")
   }
   val vps = reductionSeqs.head // Only context zero handles permutations and VMU index/mask streams.
   val executionContexts = xissParams.zip(contextLayouts).map { case (q, layouts) =>
     q.seqs.zip(layouts).map { case (s, layout) =>
       (0 until layout.size).map { c =>
+        val reductionOnly = layout.reductionOwner(c).nonEmpty
+        val lowpPath = vParams.evuCommandSubset && LowpPath.names.contains(s.name)
+        val splitFp = vParams.evuCommandSubset && vParams.issStructure == VectorIssueStructure.SplitFP &&
+          Set("fp_fma", "fp_cmp", "fp_exp", "fp_div", "fp_conv")(s.name)
+        val unused = if (splitFp && reductionOnly && s.name == "fp_fma") {
+          // SpecialSequencer supplies the seed and the accumulator supplies VS1.
+          // Single-group min/max on fp_cmp still reads its own seed.
+          Set(0, 2)
+        } else if (splitFp || lowpPath) {
+          val sourcePorts = Seq(0 -> ReadsVS1.Y, 2 -> ReadsVD.Y)
+          sourcePorts.collect { case (port, read) if !s.insns.exists(_.props.contains(read)) => port }.toSet
+        } else Set.empty[Int]
         Module(new ExecuteSequencer(s.insns, maxPipeDepth, s.fus.size,
           ordinaryOnly = layout.dedicated && layout.reductionOwner(c).isEmpty,
-          reductionOnly = layout.reductionOwner(c).nonEmpty,
-          resultForwarding = forwardingNames.contains(s.name),
-          directSumLoad = directSumLoad && s.name == "fp_fma" &&
-            !(layout.dedicated && layout.reductionOwner(c).isEmpty),
+          reductionOnly = reductionOnly,
+          resultForwarding = forwardingNames.contains(s.name) && (!compactForwarding || layout.reductionOwner(c).isEmpty),
+          collectBeforeIssue = compactForwarding && vParams.evuCommandSubset,
           restrictedInteger = s.name == "int" && c > 0,
-          unusedOperands = if (vParams.externalConversionOperands && Set("fp_bf16", "fp_xx8", "fp_mxfp")(s.name)) {
-            // External lowp commands are unmasked. The shared slot can also contain
-            // binary BF16 operations and native operations that read old vd.
-            val sourcePorts = Seq(0 -> ReadsVS1.Y, 2 -> ReadsVD.Y)
-            sourcePorts.collect { case (port, read) if !s.insns.exists(_.props.contains(read)) => port }.toSet + 3
-          } else Set.empty[Int]))
+          unusedOperands = if (lowpPath) unused + 3 else unused))
           .suggestName(s"vxs${s.name}_$c")
       }
     }
@@ -123,7 +131,8 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val reductionOwnerBySequencer = contextsByFu.zip(contextLayouts.flatten).flatMap { case (seqs, layout) =>
     seqs.zipWithIndex.map { case (seq, c) => seq -> layout.reductionOwner(c) }
   }.toMap
-  val fuBySequencer = contextsByFu.zip(flat_vxus).flatMap { case (seqs, xu) => seqs.map(_ => xu) }
+  val fuBySequencer = contextsByFu.zip(flat_vxus).flatMap { case (seqs, xu) => seqs.map(_ -> xu) }.toMap
+  require(fuBySequencer.size == flat_vxs.size)
   val representativeByFu = contextsByFu.map(seqs => flat_vxs.indexOf(seqs.head))
   io.executionPerf := 0.U.asTypeOf(io.executionPerf)
   def perfCount(condition: Bool): UInt = {
@@ -144,6 +153,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     } else 0.U(64.W)
   }
   val pendingWrites = Wire(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard)))
+  private val pendingLap = Reg(Vec(vParams.vrfBanking, Bool()))
   require(contextsByFu.size == flat_vxus.size)
 
   case class IssueGroup(
@@ -158,6 +168,80 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   ) ++ (vxissqs.zip(vxs).map { case (q, seqs) =>
     IssueGroup(q, seqs)
   })
+
+  // Keep instruction-only decisions with the VDQ payload, including when a
+  // second dequeue moves the old head. Credits and owner allocation stay live.
+  private val dispatchFields = Seq(Reduction, Wide2VD, Wide2VS2, WritesAsMask,
+    ReadsVS1AsMask, ReadsVS2AsMask, ReadsVS1, ReadsVS2, ReadsVD,
+    VMBitReadsVM, AlwaysReadsVM, WritesScalar, ScalarToVD0)
+  class DispatchEntry extends Bundle {
+    val inst = new VectorIssueInst
+    val ctrl = new VectorDecodedControl(all_supported_insns, dispatchFields)
+    val supported = Vec(allSeqs.size, Bool())
+    val bypass = new BypassClass(xissParams.size)
+    val directMinMax = Bool()
+    val slideRead = Bool()
+  }
+  val vdq = Module(new DispatchQueue(new DispatchEntry, vParams.vdqEntries))
+  val dispatchChoice = Module(new SecondDispatch(xissParams))
+  val incoming = vdq.io.enq.bits
+  io.dis.ready := vdq.io.enq.ready
+  vdq.io.enq.valid := io.dis.valid
+  incoming.inst := io.dis.bits
+  incoming.ctrl.decode(io.dis.bits)
+  incoming.supported := VecInit(allSeqs.map(_.accepts(io.dis.bits)))
+  incoming.directMinMax := VectorFastPaths.singleGroupMinMaxInstruction(io.dis.bits,
+    dLen, vParams.fp32MinMaxTree && vParams.singleGroupMinMax)
+  incoming.slideRead := VectorFastPaths.alignedSlide(io.dis.bits, dLen, vParams.alignedSlide) ||
+    VectorFastPaths.singleGroupSlide(io.dis.bits, dLen, vParams.singleGroupSlide)
+  dispatchChoice.io.incoming := io.dis.bits
+  incoming.bypass := dispatchChoice.io.decoded
+  val dispatchHead = vdq.io.deq.bits
+  dispatchChoice.io.head := dispatchHead.inst
+  dispatchChoice.io.second.valid := vdq.second.valid
+  dispatchChoice.io.second.bits := vdq.second.bits.inst
+  dispatchChoice.io.aClass := dispatchHead.bypass
+  dispatchChoice.io.bClass := vdq.second.bits.bypass
+  dispatchChoice.io.ready := VecInit(vxissqs.map(_.io.enq.ready))
+  vdq.takeSecond := dispatchChoice.io.take
+  val dispatch = Mux(vdq.takeSecond, vdq.second.bits, dispatchHead)
+  val dispatchInst = dispatch.inst
+
+  // A live VAT cannot be allocated again. Its side of tail changes only
+  // when tail wraps, so store that side XOR the wrap parity once at enqueue.
+  // Second dispatch can skip the head: use the actual VAT, not enqueue order.
+  private val previousTail = RegNext(io.vat_tail, 0.U)
+  private val previousLap = RegInit(false.B)
+  private val tailLap = previousLap ^ (io.vat_tail < previousTail)
+  previousLap := tailLap
+  private def lapOf(vat: UInt): Bool = tailLap ^ (vat < io.vat_tail)
+  private val dispatchLap = lapOf(dispatchInst.vat)
+  // Chisel names entries in iteration order. Use dispatch order rather than
+  // JVM object hashes so that age registers keep their names across emits.
+  private val seqLap = issGroups.flatMap { group =>
+    group.issq.io.enq.bits.vatLap := dispatchLap
+    group.issq.io.hazards.foreach { h =>
+      when(h.valid) { assert(h.bits.vatLap === lapOf(h.bits.vat)) }
+    }
+    group.seqs.map { s =>
+      val lap = RegEnable(group.issq.io.deq.bits.vatLap, s.io.dis.fire)
+      when(s.io.seq_hazard.valid) { assert(lap === lapOf(s.io.vat)) }
+      s -> lap
+    }
+  }.to(VectorMap)
+
+  // An IQ slot is written only while empty (no full-queue credit bypass).
+  // If an empty slot becomes live, it always takes the common VDQ tag, even
+  // for a second dispatch or a command entering two queues at once.
+  // An idle context can only take its own queue head. Speculate that tag
+  // even without a grant: the relation is ignored while the context is idle.
+  private val nextAgeTag = issGroups.flatMap { group =>
+    val head = group.issq.io.deq.bits
+    group.seqs.map { s =>
+      val replace = if (vParams.evuCommandSubset) !s.io.busy else s.io.dis.fire
+      s -> (Mux(replace, head.vat, s.io.vat), Mux(replace, head.vatLap, seqLap(s)))
+    }
+  }.to(VectorMap)
 
   // ======================================
   // Set inputs to each issq/sequencer pair
@@ -180,23 +264,28 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     issq.io.enq.bits.rs1_is_rs2 := false.B
   }
 
-  val dis_ctrl = Wire(new VectorDecodedControl(all_supported_insns, Seq(
-    Reduction, Wide2VD, Wide2VS2, WritesAsMask,
-    ReadsVS1AsMask, ReadsVS2AsMask, ReadsVS1, ReadsVS2, ReadsVD,
-    VMBitReadsVM, AlwaysReadsVM, WritesVD, WritesScalar, ScalarToVD0
-  ))).decode(dispatchInst)
+  val dis_ctrl = dispatch.ctrl
   // Allocate a shared owner before either half of a reduction enters its
   // queue. VAT parity cannot select contexts: alternating sum/max commands
   // would otherwise pin every sum to the same context.
   val reductionOwners = Module(new ReductionOwnerAllocator(vParams.reductionContexts))
   val reductionChoice = reductionOwners.io.choice
-  val dispatchReduction = !dispatchInst.vmu && dis_ctrl.bool(Reduction)
-  val dispatchDirectMinMax = dispatchReduction && VectorFastPaths.singleGroupMinMaxInstruction(dispatchInst,
-    dLen, vParams.fp32MinMaxTree && vParams.singleGroupMinMax)
+  // Only independent, single-path arithmetic can bypass a blocked head.
+  // Decode owner and queue availability in parallel with the bypass check.
+  val dispatchReduction = !dispatchHead.inst.vmu && dispatchHead.ctrl.bool(Reduction)
+  val dispatchDirectMinMax = dispatchReduction && dispatchHead.directMinMax
   val dispatchNeedsAccumulator = dispatchReduction && !dispatchDirectMinMax
   reductionOwners.io.request := interleave.B && vdq.io.deq.valid && dispatchNeedsAccumulator
   reductionOwners.io.dispatch := vdq.io.deq.fire
-  reductionOwners.io.release := VecInit(reductionSeqs.map(s => s.io.acc_done && s.io.busy)).asUInt
+  // The resident tail does not depend on operand readiness or FU grant.
+  reductionOwners.io.finishing := (if (interleave) VecInit(reductionSeqs.map { seq =>
+    seq.io.busy && flat_vxs.filter(_.usesAcc).map { s =>
+      s.io.finalFold && s.io.vat === seq.io.vat
+    }.foldLeft(false.B)(_ || _)
+  }).asUInt else 0.U)
+  reductionOwners.io.release := (if (interleave) {
+    VecInit(reductionSeqs.map(s => s.io.acc_done && s.io.busy)).asUInt
+  } else 0.U)
   val reductionBlocked = reductionOwners.io.blocked
   io.executionPerf.reductionFull := perfCount(vdq.io.deq.valid && reductionBlocked)
   io.executionPerf.reductionReleaseFull := diagnosticCount("diag_reductionReleaseFull", reductionOwners.io.fullWithRelease)
@@ -228,9 +317,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     vxissq.io.enq.bits.reads_vs1_mask := dis_ctrl.bool(ReadsVS1AsMask)
     vxissq.io.enq.bits.reads_vs2_mask := dis_ctrl.bool(ReadsVS2AsMask)
     vxissq.io.enq.bits.renv1 := (dis_ctrl.bool(ReadsVS1) && !dis_ctrl.bool(Reduction)) || dispatchDirectMinMax
-    vxissq.io.enq.bits.renv2 := dis_ctrl.bool(ReadsVS2) ||
-      VectorFastPaths.alignedSlide(dispatchInst, dLen, vParams.alignedSlide) ||
-      VectorFastPaths.singleGroupSlide(dispatchInst, dLen, vParams.singleGroupSlide)
+    vxissq.io.enq.bits.renv2 := dis_ctrl.bool(ReadsVS2) || dispatch.slideRead
     vxissq.io.enq.bits.renvd := dis_ctrl.bool(ReadsVD)
     vxissq.io.enq.bits.renvm := (!dispatchInst.vm && dis_ctrl.bool(VMBitReadsVM)) || dis_ctrl.bool(AlwaysReadsVM)
     vxissq.io.enq.bits.wvd := !dis_ctrl.bool(WritesScalar)
@@ -245,16 +332,17 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val issq_stall = Wire(Vec(issGroups.size, Bool()))
   val withoutOwnerStall = dispatchChoice.io.sumProbe.map(_ => Wire(Vec(issGroups.size, Bool())))
   dispatchChoice.io.sumProbe.foreach { probe =>
-    probe.onlyOwnerMissing := vParams.enableOOO.B && vdq.io.deq.valid && !vdq.takeSecond &&
+    probe.onlyOwnerMissing := vdq.io.deq.valid && !vdq.takeSecond &&
       reductionBlocked && !withoutOwnerStall.get.orR
     probe.dequeue := vdq.io.deq.fire
     for ((name, index) <- EvuSumLookahead.names.zipWithIndex) {
       io.executionPerf.sumLookahead(index) := diagnosticCount(s"diag_sum_$name", probe.events(index))
     }
   }
-  vdq.io.deq.ready := !issq_stall.orR && !reductionBlocked
+  val headReady = !issq_stall.orR && !reductionBlocked
+  vdq.io.deq.ready := vdq.takeSecond || headReady
   when(vdq.takeSecond) {
-    assert(vdq.io.deq.fire && !dispatchReduction && !dispatchInst.vmu &&
+    assert(vdq.io.deq.fire && !dispatchReduction && !dis_ctrl.bool(Reduction) && !dispatchInst.vmu &&
       !vpissq.io.enq.valid && PopCount(VecInit(vxissqs.map(_.io.enq.fire))) === 1.U)
   }
   io.executionPerf.dispatchSecondIssues := diagnosticCount("dispatchSecondIssues",
@@ -264,10 +352,8 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val dispatchNames = Seq("load", "store", "special") ++ xissParams.map(_.name)
   for ((name, index) <- dispatchNames.zipWithIndex if EvuDispatchPerf.names.contains(name)) {
     io.executionPerf.dispatchQueueWait(EvuDispatchPerf.names.indexOf(name)) :=
-      diagnosticCount(s"diag_dispatch_${name}_queueWait", vdq.io.deq.valid && issq_stall(index))
+      diagnosticCount(s"diag_dispatch_${name}_queueWait", vdq.io.deq.valid && !vdq.takeSecond && issq_stall(index))
   }
-
-  var flat_vxu_id: Int = 0
 
   for ((group, i) <- issGroups.zipWithIndex) {
     val otherIssGroups = issGroups.zipWithIndex.filter(_._2 != i).map(_._1)
@@ -279,34 +365,55 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       val otherSeqs = otherIssqSeqs ++ otherSameIssqSeqs
 
       val vat = seq.io.vat
+      // Only age is registered. Progress and the current read/write masks
+      // must remain live for chaining, including the last group of a writer.
+      val (readerVat, readerLap) = nextAgeTag(seq)
+      def beforeReader(tag: UInt, lap: Bool): Bool = (tag < readerVat) ^ lap ^ readerLap
+      val arrivalOlder = beforeReader(dispatchInst.vat, dispatchLap)
+      val queued = otherIssqs.flatMap(_.io.hazards).map { h =>
+        // A live slot cannot be replaced on the same edge. For an empty slot
+        // the only possible new tag is the selected dispatch, including when
+        // one command enters two IQs. The post-edge valid gates unused ages.
+        val residentOlder = beforeReader(h.bits.vat, h.bits.vatLap)
+        val older = RegNext(Mux(h.valid, residentOlder, arrivalOlder))
+        when(seq.io.seq_hazard.valid && h.valid) {
+          assert(older === ((h.bits.vat < vat) ^ h.bits.vatLap ^ seqLap(seq)))
+        }
+        (h.valid && older, h.bits)
+      }
+      val olderContext = otherSeqs.map { s =>
+        val (writerVat, writerLap) = nextAgeTag(s)
+        val older = RegNext(beforeReader(writerVat, writerLap))
+        when(seq.io.seq_hazard.valid && s.io.seq_hazard.valid) {
+          assert(older === ((s.io.vat < vat) ^ seqLap(s) ^ seqLap(seq)))
+        }
+        s -> older
+      }.to(VectorMap)
 
-      seq.io.vat_head := io.vat_head
-
-      val older_issq_wintents = FillInterleaved(egsPerVReg, otherIssqs.map { i =>
-        i.io.hazards.map(h => Mux(vatOlder(h.bits.vat, vat) && h.valid, h.bits.wintent, 0.U))
-      }.flatten.foldLeft(0.U)(_|_))
+      val queuedWrites = queued.map {
+        case (older, h) => Mux(older, h.wintent, 0.U)
+      }.foldLeft(0.U(32.W))(_|_)
+      val older_issq_wintents = FillInterleaved(egsPerVReg, queuedWrites)
       val older_seq_wintents = otherSeqs.map { s =>
-        Mux(vatOlder(s.io.seq_hazard.bits.vat, vat) && s.io.seq_hazard.valid, s.io.seq_hazard.bits.wintent, 0.U)
+        Mux(olderContext(s) && s.io.seq_hazard.valid, s.io.seq_hazard.bits.wintent, 0.U)
       }.reduce(_|_)
       val older_wintents = older_issq_wintents | older_seq_wintents
 
-      val older_issq_rintents = FillInterleaved(egsPerVReg, otherIssqs.map { i =>
-        i.io.hazards.map(h => Mux(vatOlder(h.bits.vat, vat) && h.valid, h.bits.rintent, 0.U))
-      }.flatten.foldLeft(0.U)(_|_))
+      val older_issq_rintents = FillInterleaved(egsPerVReg, queued.map {
+        case (older, h) => Mux(older, h.rintent, 0.U)
+      }.foldLeft(0.U)(_|_))
       val older_seq_rintents = otherSeqs.map { s =>
-        Mux(vatOlder(s.io.seq_hazard.bits.vat, vat) && s.io.seq_hazard.valid, s.io.seq_hazard.bits.rintent, 0.U)
+        Mux(olderContext(s) && s.io.seq_hazard.valid, s.io.seq_hazard.bits.rintent, 0.U)
       }.reduce(_|_)
       val older_rintents = older_issq_rintents | older_seq_rintents
 
-      val (other_vxus, same_vxu): (Seq[ExecutionUnit], Option[ExecutionUnit]) = seq match {
-        case s: ExecuteSequencer => {
-          val same_vxu = fuBySequencer(flat_vxu_id)
-          val other_vxus = flat_vxus.filterNot(_ == same_vxu)
-          flat_vxu_id += 1
-          (other_vxus, Some(same_vxu))
-        }
-        case _ => (flat_vxus, None)
+      val same_vxu = seq match {
+        case s: ExecuteSequencer =>
+          s.io.vat_head := io.vat_head
+          Some(fuBySequencer(s))
+        case _ => None
       }
+      val other_vxus = flat_vxus.filterNot(same_vxu.contains)
 
       // Older writes from adjacent VXUs will always induce WAW/RAW, but older
       // writes from the same VXU may be from the same instruction, and no WAR
@@ -323,11 +430,21 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         Mux(h.valid, h.bits.eg_oh, 0.U)
       }.reduce(_|_)
 
-      val older_buffered_writes = pendingWrites.map { h =>
-        Mux(h.valid && vatOlder(h.bits.vat, vat), h.bits.eg_oh, 0.U)
+      val older_buffered_writes = pendingWrites.zip(pendingLap).map { case (h, lap) =>
+        val older = (h.bits.vat < vat) ^ lap ^ seqLap(seq)
+        when(h.valid && seq.io.seq_hazard.valid) {
+          assert(older === vatOlder(h.bits.vat, vat), "Buffered VRF write lost its VAT age")
+        }
+        Mux(h.valid && older, h.bits.eg_oh, 0.U)
       }.reduce(_ | _)
 
-      seq.io.older_writes := older_pipe_writes | older_iter_writes | older_buffered_writes | older_wintents
+      val activeWrites = older_pipe_writes | older_iter_writes | older_buffered_writes | older_seq_wintents
+      seq.io match {
+        case indexed: IndexedSequencerIO[_] =>
+          indexed.queuedWrites := queuedWrites
+          indexed.older_writes := activeWrites
+        case _ => seq.io.older_writes := activeWrites | older_issq_wintents
+      }
       seq.io.older_reads := older_rintents
 
       seq match {
@@ -338,7 +455,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
           val unknown = (older_wintents | older_other_pipe_writes | older_iter_writes | older_buffered_writes)(eg)
           // A row still collecting groups owns the one shared comparison scratchpad.
           val collecting = otherSameIssqSeqs.collect { case y: ExecuteSequencer =>
-            y.io.busy && vatOlder(y.io.vat, vat) &&
+            y.io.busy && olderContext(y) &&
               xiangshan.evu.EvuBlock.amax(y.io.iss.bits.funct3, y.io.iss.bits.funct6)
           }.foldLeft(false.B)(_ || _)
           val writers = unit.io.pipe_hazards.zip(unit.pipeAmaxQuarters.get).map { case (h, tag) =>
@@ -367,7 +484,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
                 y.io.iss.bits.wvd_eg === eg && p.writer.bits =/= slot).getOrElse(false.B)
               case _ => false.B
             }
-            h.valid && vatOlder(h.bits.vat, vat) && h.bits.wintent(eg) && !disjoint
+            h.valid && olderContext(s) && h.bits.wintent(eg) && !disjoint
           }.foldLeft(false.B)(_ || _)
           val unit = same_vxu.get
           val pipeConflict = unit.io.pipe_hazards.zip(unit.pipePackSlots.get).map { case (h, p) =>
@@ -378,18 +495,10 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         }
         case _ =>
       }
-
-      if (!vParams.enableOOO) {
-        // stall dispatch if any other sequencers are at the head and stalled
-        seq.io.dis_stall := otherSeqs.map { s =>
-          s.io.busy && s.io.head && !(s.io.iss.valid && s.io.iss.ready)
-        }.orR
-      } else {
-        seq.io.dis_stall := false.B // never stall dispatch
-      }
     }
 
-    val supported = group.seqs.map(_.accepts(dispatchInst))
+    val indices = group.seqs.map(s => allSeqs.indexOf(s))
+    val supported = indices.map(j => dispatchHead.supported(j))
     // With no owner, contextAllowed masks both halves of a reduction. Observe actual queue space separately.
     withoutOwnerStall.foreach(_(i) := supported.orR && !group.issq.io.enq.ready)
     val accepts = group.seqs.zipWithIndex.map { case (seq, c) =>
@@ -404,9 +513,18 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     }
     issq_stall(i) := !group.issq.io.enq.ready && accepts.orR
 
-    group.issq.io.enq.valid := vdq.io.deq.valid && !issq_stall.orR && !reductionBlocked && accepts.orR
+    // The second instruction has already passed its destination credit check.
+    // Keep the actual context decode (including restricted integer contexts)
+    // on the data input, off the global enqueue enable.
+    val vxIndex = vxissqs.indexOf(group.issq)
+    val secondTarget = if (vxIndex < 0) false.B else dispatchChoice.io.secondPath(vxIndex)
+    val secondSeq = if (vxIndex < 0) 0.U else VecInit(indices.map(j => vdq.second.bits.supported(j))).asUInt
+    when(vdq.takeSecond) {
+      assert(secondTarget === secondSeq.orR && (!secondTarget || group.issq.io.enq.ready))
+    }
+    group.issq.io.enq.valid := vdq.io.deq.valid && Mux(vdq.takeSecond, secondTarget, headReady && accepts.orR)
     group.issq.io.enq.bits.viewAsSupertype(new VectorIssueInst) := dispatchInst
-    group.issq.io.enq.bits.seq := VecInit(accepts).asUInt
+    group.issq.io.enq.bits.seq := Mux(vdq.takeSecond, secondSeq, VecInit(accepts).asUInt)
 
     // In case of multiple available sequencers, select the first ready one
     val valid_seqs = group.issq.io.deq.bits.seq
@@ -428,11 +546,14 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   // Connect reads to VRF
 
   val vrf = Module(new RegisterAccess(flat_vxs.size, maxPipeDepth,
+    writePorts = contextsByFu.zipWithIndex.flatMap { case (seqs, unit) =>
+      seqs.map(seq => VrfWritePort(unit, seq.returnSlots))
+    },
     reductionContexts = vParams.reductionContexts,
     shortIntegerContexts = flat_vxs.zipWithIndex.collect { case (seq, i) if seq.restrictedInteger => i }.toSet,
     unusedOperands = flat_vxs.zipWithIndex.flatMap { case (s, i) => s.unusedOperands.map((_, i)) }.toSet,
     executionClasses = contextsByFu.zip(xissParams.flatMap(_.seqs)).flatMap { case (seqs, factory) =>
-      Seq.fill(seqs.size)(EvuReadClass.names.indexOf(factory.name) match { case -1 => 4; case id => id })
+      Seq.fill(seqs.size)(EvuReadClass.index(factory.name))
     }))
   pendingWrites := vrf.io.pendingWrites
   io.debugVrf.foreach(_ := vrf.io.debug.get)
@@ -441,89 +562,124 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val forwardSeqs = flat_vxs.filter(_.io.forward.nonEmpty)
   val forwardPorts = forwardSeqs.flatMap(s => (0 until 3).filterNot(s.unusedOperands).map(p => (s, p)))
   val forwardIndex = forwardPorts.zipWithIndex.toMap
-  val forwardUnits = flat_vxus.zip(xissParams.flatMap(_.seqs)).collect {
-    case (unit, factory) if forwardingNames.contains(factory.name) && unit.pipe_fus.nonEmpty => unit
-  }
-  val forwardIterUnits = flat_vxus.zip(xissParams.flatMap(_.seqs)).collect {
-    case (unit, factory) if vParams.extendedResultForwarding && forwardingNames.contains(factory.name) &&
-      unit.iter_fus.nonEmpty => unit
-  }
-  val forwardWriters = scala.collection.mutable.ArrayBuffer.empty[ValidIO[VectorForwardWriter]]
-  def forwardWriter(valid: Bool, vat: UInt, writes: UInt): Unit = {
-    val writer = Wire(Valid(new VectorForwardWriter))
-    writer.valid := valid
-    writer.bits.vat := vat
-    writer.bits.writes := writes
-    forwardWriters += writer
-  }
-  for (queue <- allIssQs; hazard <- queue.io.hazards) {
-    forwardWriter(hazard.valid, hazard.bits.vat, FillInterleaved(egsPerVReg, hazard.bits.wintent))
-  }
-  for (seq <- allSeqs) {
-    forwardWriter(seq.io.seq_hazard.valid, seq.io.seq_hazard.bits.vat, seq.io.seq_hazard.bits.wintent)
-  }
-  for (unit <- flat_vxus; hazard <- unit.io.pipe_hazards.toSeq ++ unit.io.iter_hazards.toSeq) {
-    forwardWriter(hazard.valid, hazard.bits.vat, hazard.bits.eg_oh)
-  }
-  for (hazard <- pendingWrites) { forwardWriter(hazard.valid, hazard.bits.vat, hazard.bits.eg_oh) }
-  val forwarding = Module(new VectorResultForwarding(forwardUnits.size + forwardIterUnits.size, forwardPorts.size + 1,
-    forwardWriters.size, partial = vParams.shortResultForwarding,
-    retainCycles = if (vParams.shortResultForwarding) 4 else 0,
-    invalidationPorts = vParams.vrfBanking))
-  forwarding.io.tail := io.vat_tail
-  forwarding.io.writers := VecInit(forwardWriters.toSeq)
-  forwarding.io.invalidate := vrf.io.writeInvalidations
-  for ((unit, i) <- forwardUnits.zipWithIndex) {
-    val result = forwarding.io.results(i)
-    result.valid := unit.io.pipe_write.valid && unit.io.pipeWriteForwardable
-    result.bits.eg := unit.io.pipe_write.bits.eg
-    result.bits.data := unit.io.pipe_write.bits.data
-    result.bits.mask := unit.io.pipe_write.bits.mask
-    result.bits.vat := unit.io.pipeWriteVat
-    forwarding.io.accepted.foreach(_(i) := unit.io.pipe_write.valid)
-  }
-  for ((unit, index) <- forwardIterUnits.zipWithIndex) {
-    val result = forwarding.io.results(forwardUnits.size + index)
-    result.valid := unit.io.iter_write.valid && unit.io.iterWriteForwardable
-    result.bits.eg := unit.io.iter_write.bits.eg
-    result.bits.data := unit.io.iter_write.bits.data
-    result.bits.mask := unit.io.iter_write.bits.mask
-    result.bits.vat := unit.io.iterWriteVat
-    forwarding.io.accepted.foreach(_(forwardUnits.size + index) := unit.io.iter_write.fire)
-  }
+  val queueWriters = allIssQs.flatMap(_.io.hazards)
+  val singleWriters = flat_vxus.flatMap(unit => unit.io.pipe_hazards.toSeq ++ unit.io.iter_hazards.toSeq) ++ pendingWrites
   forwardSeqs.foreach(s => s.unusedOperands.filter(_ < 3).foreach(i => s.io.forward.get(i).available := false.B))
-  val forwardReads = forwardPorts.map { case (s, p) =>
-    (Seq(s.io.rvs1, s.io.rvs2, s.io.rvd)(p), s.io.forward.get(p), s.io.vat)
+  val storeForwardIndex = forwardPorts.size
+  val readers = forwardPorts.map { case (s, p) =>
+    (Seq(s.io.rvs1, s.io.rvs2, s.io.rvd)(p).req, s.io.forward.get(p), s.io.vat)
+  } :+ ((vss.io.rvd, vss.io.forward.get, vss.io.vat))
+  val forwarded = Wire(Vec(readers.size, Valid(UInt(dLen.W))))
+  val loadForwardHits = scala.collection.mutable.ArrayBuffer.empty[Bool]
+  if (compactForwarding) {
+    // A committed row is a faster VRF read, never permission to bypass RAW.
+    // No result, live writer set, or VAT comparison feeds issue through here.
+    for (((req, port, _), i) <- readers.zipWithIndex) {
+      port.available := false.B
+      val rows = vrf.io.committedRows
+      // Only a complete write can supply an unmasked VRF row. Partial writes
+      // still replace the bank entry, so they invalidate any older full hit.
+      val matches = rows.map(row => row.valid && row.bits.write.byteMask.andR && row.bits.write.eg === req.bits.eg)
+      forwarded(i).valid := port.eligible && matches.orR
+      forwarded(i).bits := Mux1H(matches, rows.map(_.bits.write.data))
+      loadForwardHits += (req.fire && forwarded(i).valid && Mux1H(matches, rows.map(_.bits.load)))
+    }
+    io.executionPerf.vectorForwardNewer := 0.U
+  } else {
+    val forwardUnits = flat_vxus.zip(xissParams.flatMap(_.seqs)).collect {
+      case (unit, factory) if forwardingNames.contains(factory.name) && unit.pipe_fus.nonEmpty => unit
+    }
+    val forwardIterUnits = flat_vxus.zip(xissParams.flatMap(_.seqs)).collect {
+      case (unit, factory) if vParams.extendedResultForwarding && forwardingNames.contains(factory.name) &&
+        unit.iter_fus.nonEmpty => unit
+    }
+    val forwarding = Module(new VectorResultForwarding(forwardUnits.size + forwardIterUnits.size, readers.size,
+      allSeqs.size, partial = vParams.shortResultForwarding,
+      retainCycles = if (vParams.shortResultForwarding) 4 else 0,
+      invalidationPorts = vParams.vrfBanking, registerWriters = queueWriters.size,
+      singleWriters = singleWriters.size, byteReads = true))
+    forwarding.io.tail := io.vat_tail
+    // Only sequencers carry arbitrary EG sets. Keep IQ register masks and
+    // individual in-flight destinations in their original representation.
+    for ((w, seq) <- forwarding.io.writers.zip(allSeqs)) {
+      w.valid := seq.io.seq_hazard.valid
+      w.bits.vat := seq.io.seq_hazard.bits.vat
+      w.bits.writes := seq.io.seq_hazard.bits.wintent
+    }
+    for ((w, h) <- forwarding.io.registerWrites.zip(queueWriters)) {
+      w.valid := h.valid
+      w.bits.vat := h.bits.vat
+      w.bits.writes := h.bits.wintent
+    }
+    for ((w, h) <- forwarding.io.singleWrites.zip(singleWriters)) {
+      w.valid := h.valid
+      w.bits.vat := h.bits.vat
+      w.bits.eg := h.bits.eg
+    }
+    forwarding.io.invalidate := vrf.io.writeInvalidations
+    for ((unit, i) <- forwardUnits.zipWithIndex) {
+      val result = forwarding.io.results(i)
+      result.valid := unit.io.pipe_write.valid && unit.io.pipeWriteForwardable
+      result.bits.eg := unit.io.pipe_write.bits.eg
+      result.bits.data := unit.io.pipe_write.bits.data
+      result.bits.mask := unit.io.pipe_write.bits.mask
+      result.bits.vat := unit.io.pipeWriteVat
+      forwarding.io.accepted.foreach(_(i) := unit.io.pipe_write.valid)
+    }
+    for ((unit, index) <- forwardIterUnits.zipWithIndex) {
+      val result = forwarding.io.results(forwardUnits.size + index)
+      result.valid := unit.io.iter_write.valid && unit.io.iterWriteForwardable
+      result.bits.eg := unit.io.iter_write.bits.eg
+      result.bits.data := unit.io.iter_write.bits.data
+      result.bits.mask := unit.io.iter_write.bits.mask
+      result.bits.vat := unit.io.iterWriteVat
+      forwarding.io.accepted.foreach(_(forwardUnits.size + index) := unit.io.iter_write.fire)
+    }
+    // Decode the interval once per bank, in parallel with the FMA address.
+    val afterLoad = vrf.io.pendingLoads.map { load =>
+      VecInit.tabulate(1 << vParams.vatSz)(i => vatOlder(load.bits.vat, i.U)).asUInt
+    }
+    for (((req, operand, vat), i) <- readers.zipWithIndex) {
+      forwarding.io.reads(i).valid := operand.eligible
+      forwarding.io.reads(i).bits.eg := req.bits.eg
+      forwarding.io.reads(i).bits.vat := vat
+      forwarding.io.reads(i).bits.mask := operand.mask
+      val arithmeticResult = forwarding.io.out(i)
+      forwarded(i) := arithmeticResult
+      // Only ordinary FMAs need the wide load bypass for load -> square.
+      if (i < storeForwardIndex && forwardPorts(i)._2 < 2 &&
+          fuBySequencer(forwardPorts(i)._1).descName == "fp_fma" && !forwardPorts(i)._1.reductionOnly) {
+        val eg = req.bits.eg
+        val bank = vrfBank(eg)
+        val load = vrf.io.pendingLoads(bank)
+        val older = forwarding.io.olderWriterVats(i)
+        val intervening = Mux1H(UIntToOH(bank, vParams.vrfBanking), afterLoad.map(tags => (tags & older).orR))
+        val hit = operand.eligible && load.valid && load.bits.eg === eg &&
+          vatOlder(load.bits.vat, vat) && !intervening && !arithmeticResult.valid
+        when(hit) {
+          forwarded(i).valid := true.B
+          forwarded(i).bits := load.bits.data & operand.mask
+        }
+        loadForwardHits += (hit && req.fire)
+      }
+      operand.available := forwarded(i).valid
+    }
+    io.executionPerf.vectorForwardNewer := diagnosticCount("vectorForwardNewer",
+      forwarding.io.newerWriter.asUInt.orR.asUInt)
   }
-  for (((read, port, vat), i) <- forwardReads.zipWithIndex) {
-    forwarding.io.reads(i).valid := port.eligible
-    forwarding.io.reads(i).bits.eg := read.req.bits.eg
-    forwarding.io.reads(i).bits.vat := vat
-    forwarding.io.reads(i).bits.mask := port.mask
-    port.available := forwarding.io.out(i).valid
-  }
-  val storeForwardIndex = forwardReads.size
-  forwarding.io.reads(storeForwardIndex).valid := vss.io.forward.get.eligible
-  forwarding.io.reads(storeForwardIndex).bits.eg := vss.io.rvd.bits.eg
-  forwarding.io.reads(storeForwardIndex).bits.vat := vss.io.vat
-  forwarding.io.reads(storeForwardIndex).bits.mask := vss.io.forward.get.mask
-  vss.io.forward.get.available := forwarding.io.out(storeForwardIndex).valid
   io.executionPerf.vectorForwards := diagnosticCount("vectorForwards", PopCount(VecInit(
-    forwardReads.zipWithIndex.map { case ((read, _, _), i) => read.req.fire && forwarding.io.out(i).valid } :+
-      (vss.io.rvd.fire && forwarding.io.out(storeForwardIndex).valid))))
-  io.executionPerf.vectorForwardNewer := diagnosticCount("vectorForwardNewer",
-    forwarding.io.newerWriter.asUInt.orR.asUInt)
+    readers.zipWithIndex.map { case ((req, _, _), i) => req.fire && forwarded(i).valid })))
 
   vrf.io.vls.rvm.req <> vls.io.rvm
   vrf.io.vss.rvd.req <> vss.io.rvd
-  vrf.io.vss.rvd.req.valid := vss.io.rvd.valid && !forwarding.io.out(storeForwardIndex).valid
-  vss.io.rvd.ready := vrf.io.vss.rvd.req.ready || forwarding.io.out(storeForwardIndex).valid
+  vrf.io.vss.rvd.req.valid := vss.io.rvd.valid && !forwarded(storeForwardIndex).valid
+  vss.io.rvd.ready := vrf.io.vss.rvd.req.ready || forwarded(storeForwardIndex).valid
   vrf.io.vss.rvm.req <> vss.io.rvm
   vrf.io.vss.e0Read := vss.io.e0Read
   // A forwarding hit forces ready; do not feed collector ready back into its invalidation.
-  vrf.io.vss.bypass := vss.io.rvd.valid && forwarding.io.out(storeForwardIndex).valid
-  vss.io.rvd_resp := Mux(forwarding.io.out(storeForwardIndex).valid,
-    forwarding.io.out(storeForwardIndex).bits, vrf.io.vss.rvd.resp)
+  vrf.io.vss.bypass := vss.io.rvd.valid && forwarded(storeForwardIndex).valid
+  vss.io.rvd_resp := Mux(forwarded(storeForwardIndex).valid,
+    forwarded(storeForwardIndex).bits, vrf.io.vss.rvd.resp)
   vss.io.rvm_resp := vrf.io.vss.rvm.resp
   for ((seq, i) <- reductionSeqs.zipWithIndex) {
     vrf.io.vps(i).rvs2.req <> seq.io.rvs2
@@ -535,8 +691,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   }
 
   val executeCandidates = scala.collection.mutable.ArrayBuffer.empty[DecoupledIO[ExecuteMicroOpWithData]]
-  val loadForwardHits = scala.collection.mutable.ArrayBuffer.empty[Bool]
-  val packClients = flat_vxs.indices.filter(i => fuBySequencer(i).descName == "fp_fma" &&
+  val packClients = flat_vxs.indices.filter(i => flat_vxs(i).io.forward.nonEmpty && fuBySequencer(flat_vxs(i)).descName == "fp_fma" &&
     flat_vxs(i).packWaw.nonEmpty)
   val packLine = Option.when(packClients.nonEmpty)(Module(new PackDescriptorLine(
     log2Ceil(egsTotal), dLen, packClients.size, vParams.vrfBanking)))
@@ -544,7 +699,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val packReuseHits = scala.collection.mutable.ArrayBuffer.empty[Bool]
   for (i <- 0 until flat_vxs.size) {
     val vxs = flat_vxs(i)
-    val vxu = fuBySequencer(i)
+    val vxu = fuBySequencer(vxs)
     vrf.io.vxs(i).bypass := VecInit.fill(3)(false.B)
 
     vrf.io.vxs(i).rvs1.req <> vxs.io.rvs1.req
@@ -557,32 +712,12 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     if (vxs.io.forward.nonEmpty) {
       for (((read, memory), port) <- Seq((vxs.io.rvs1, vrf.io.vxs(i).rvs1),
         (vxs.io.rvs2, vrf.io.vxs(i).rvs2), (vxs.io.rvd, vrf.io.vxs(i).rvd)).zipWithIndex if !vxs.unusedOperands(port)) {
-        val forwardReadIndex = forwardIndex((vxs, port))
-        val arithmeticResult = forwarding.io.out(forwardReadIndex)
-        val result = WireInit(arithmeticResult)
-        // Only ordinary FMAs need the wide load bypass for load -> square.
-        if (port < 2 && vxu.descName == "fp_fma" && !vxs.reductionOnly) {
-          val eg = read.req.bits.eg
-          val load = vrf.io.pendingLoads(vrfBank(eg))
-          val vat = vxs.io.vat
-          val writer = forwarding.io.youngestWriter(forwardReadIndex)
-          val loadAge = load.bits.vat - io.vat_tail
-          val intervening = writer.valid && loadAge < writer.bits
-          val operand = vxs.io.forward.get(port)
-          val hit = operand.eligible && load.valid && load.bits.eg === eg &&
-            vatOlder(load.bits.vat, vat) && !intervening && !arithmeticResult.valid
-          when(hit) {
-            result.valid := true.B
-            result.bits := load.bits.data & operand.mask
-          }
-          operand.available := result.valid
-          loadForwardHits += (hit && read.req.fire)
-        }
+        val result = forwarded(forwardIndex((vxs, port)))
         val reuse = if (port == 0 && packClients.contains(i)) {
           val line = packLine.get
           val eg = read.req.bits.eg
           val pack = vxs.packWaw.get.writer.valid
-          val safe = pack && !vxs.io.older_writes(eg) && !vxs.io.e0Read(0)
+          val safe = pack && !vxs.io.hasOlderWrite(eg) && !vxs.io.e0Read(0)
           val hit = safe && line.io.tag.valid && line.io.tag.bits === eg && !result.valid
           // Only a consumed, complete VRF response may seed the shared line.
           val fill = line.io.fill(packClients.indexOf(i))
@@ -666,7 +801,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         vxu_iss.rvs2_data := acc_other_data
         vxu_iss.rvs2_eew := vxs_iss.vd_eew
       } .elsewhen (vxs_iss.acc_fold) {
-        val acc_fold_id = vxs_iss.acc_fold_id
+        val acc_fold_id = vxs_iss.acc_fold_id(log2Ceil(log2Ceil(dLenB)) - 1, 0)
         val folded = VecInit.tabulate(log2Ceil(dLenB))(i => acc_data((dLen >> i) - 1, dLen >> (i + 1)))(acc_fold_id)
         // Only the lower half of the remaining lanes participates in a fold.
         // Computing the discarded lanes can otherwise raise spurious flags
@@ -713,51 +848,69 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
   // Contexts share one arithmetic unit and one physical result channel.
   // Reserve output time across all contexts, including different latencies.
-  val directSumFire = WireInit(false.B)
-  io.executionPerf.reductionDirectLoads := diagnosticCount("reductionDirectLoads", directSumFire)
+  // XSTile still exposes this counter. All sum groups now use the FMA.
+  io.executionPerf.reductionDirectLoads := 0.U
   for (((seqs, xu), factory) <- contextsByFu.zip(flat_vxus).zip(xissParams.flatMap(_.seqs))) {
     seqs.foreach(_.io.lookahead := 0.U.asTypeOf(seqs.head.io.lookahead))
     val lookaheadEligible = WireInit(false.B)
     val slideLookaheadEligible = WireInit(false.B)
     val nextPackVs1Hint = WireInit(false.B)
-    if (vParams.crossInstructionPrefetch || factory.name == "fp_exp") {
-      val queueIndex = xissParams.indexWhere(_.seqs.exists(_.name == factory.name))
-      val next = vxissqs(queueIndex).io.deq
-      val prefetch = Module(new InstructionPrefetch(factory.insns, forwardWriters.size,
+    val queueIndex = xissParams.indexWhere(_.seqs.exists(_.name == factory.name))
+    if (xissParams(queueIndex).depth > 0 && (vParams.crossInstructionPrefetch || factory.name == "fp_exp")) {
+      val queue = vxissqs(queueIndex).io
+      val queued = queue.successor.get
+      val next = Wire(chiselTypeOf(queued))
+      next.valid := queued.valid || queue.enq.fire
+      next.bits := Mux(queued.valid, queued.bits, queue.enq.bits)
+      val update = !queue.deq.valid || queue.deq.ready
+      val prefetch = Module(new InstructionPrefetch(factory.insns,
         fallback = factory.name == "fp_exp"))
       prefetch.io.next.valid := next.valid
+      prefetch.io.update := update
       prefetch.io.next.bits := next.bits.viewAsSupertype(new BackendIssueInst)
+      prefetch.queued.foreach { q =>
+        q.valid := queued.valid
+        q.bits := queued.bits.viewAsSupertype(new BackendIssueInst)
+      }
       prefetch.io.accepts := seqs.head.accepts(next.bits)
-      prefetch.io.atTail := seqs.head.io.atTail
-      prefetch.io.vatHead := io.vat_head
-      prefetch.io.vatTail := io.vat_tail
-      prefetch.io.writers := VecInit(forwardWriters.toSeq)
-      seqs.head.io.lookahead := prefetch.io.hints
+      // Start a first-row read while an idle context loads its instruction.
+      // Route the saved head hint to the actual receiver: an ordinary second
+      // context can take the head while the primary is finishing its tail.
+      val receive = vParams.evuCommandSubset.B && queue.deq.fire
+      prefetch.io.nearTail := seqs.head.io.nearTail || receive
+      for (seq <- seqs) {
+        when(Mux(receive, seq.io.dis.fire, (seq == seqs.head).B)) {
+          seq.io.lookahead := prefetch.io.hints
+        }
+      }
       if (factory.name == "fp_fma") packLine.foreach { line =>
         val hint = prefetch.io.hints(0)
-        val pack = xiangshan.evu.EvuBlock.pack(next.bits.funct3, next.bits.funct6)
+        val pack = RegEnable(xiangshan.evu.EvuBlock.pack(next.bits.funct3, next.bits.funct6), update)
         when(pack && line.io.tag.valid && line.io.tag.bits === hint.bits.eg) {
           seqs.head.io.lookahead(0).valid := false.B
         }
       }
       if (vParams.diagnosticCounters && factory.name == "fp_fma") {
-        nextPackVs1Hint := seqs.head.io.atTail && prefetch.io.hints(0).valid && next.valid &&
-          xiangshan.evu.EvuBlock.pack(next.bits.funct3, next.bits.funct6)
+        nextPackVs1Hint := prefetch.io.hints(0).valid &&
+          RegEnable(xiangshan.evu.EvuBlock.pack(next.bits.funct3, next.bits.funct6), update)
       }
       lookaheadEligible := prefetch.io.hints.map(_.valid).reduce(_ || _)
       slideLookaheadEligible := prefetch.io.slide
     }
     val criticalPriority = Set("fp_fma", "fp_cmp").contains(factory.name)
-    val routesDirectLoads = factory.name == "fp_fma" && directSumLoad
-    val arb = Module(new SharedExecutionArbiter(seqs.size, maxPipeDepth, xu.nFUs, criticalPriority, routesDirectLoads))
+    val arb = Module(new SharedExecutionArbiter(seqs.size, maxPipeDepth, xu.nFUs, criticalPriority))
     for ((seq, c) <- seqs.zipWithIndex) { arb.io.in(c) <> executeCandidates(flat_vxs.indexOf(seq)) }
-    if (routesDirectLoads) {
-      directSumFire := ReductionFirstGroup.route(arb.io.out, xu.io.iss, reductionSeqs)
-      arb.directLoadFire.get := directSumFire
-      seqs.foreach(_.directLoadFire.foreach(_ := directSumFire))
-    } else {
-      xu.io.iss <> arb.io.out
+    xu.intWiden.foreach { source =>
+      require(seqs.tail.forall(_.restrictedInteger))
+      source.from(executeCandidates(flat_vxs.indexOf(seqs.head)).bits)
+      for (in <- arb.io.in.tail) {
+        when(in.fire) {
+          assert(in.bits.rvs1_eew >= in.bits.vd_eew && in.bits.rvs2_eew >= in.bits.vd_eew,
+            "A secondary INT context issued widening arithmetic")
+        }
+      }
     }
+    xu.io.iss <> arb.io.out
     val perfIndex = EvuFuPerf.names.indexOf(factory.name)
     if (perfIndex >= 0 && (vParams.diagnosticCounters || !Set("int", "fp_div").contains(factory.name))) {
       val counters = io.executionPerf.byFu(perfIndex)
@@ -774,7 +927,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       counters.writebackWait := perfCount(seqs.map(_.io.waitReason.writeback).reduce(_ || _))
       counters.executionWait := perfCount(seqs.map(_.io.waitReason.execution).reduce(_ || _))
       counters.queueWait := perfCount(queue.io.deq.valid && !queue.io.deq.ready)
-      counters.dispatchBlocked := perfCount(vdq.io.deq.valid && issq_stall(3 + queueIndex))
+      counters.dispatchBlocked := perfCount(vdq.io.deq.valid && !vdq.takeSecond && issq_stall(3 + queueIndex))
       val pendingWork = queue.io.deq.valid || seqs.map(_.io.busy).reduce(_ || _)
       if (vParams.diagnosticCounters && EvuIdleHazards.units.contains(factory.name)) {
         val index = EvuIdleHazards.units.indexOf(factory.name)
@@ -805,8 +958,12 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
           h.bits.rintent, 0.U(32.W))).foldLeft(0.U(32.W))(_ | _)
         val writes = queue.io.hazards.map(h => Mux(h.valid && h.bits.vat === next.vat,
           h.bits.wintent, 0.U(32.W))).foldLeft(0.U(32.W))(_ | _)
-        val olderWrites = forwardWriters.map(h => Mux(h.valid && vatOlder(h.bits.vat, next.vat),
-          archMask(h.bits.writes), 0.U(32.W))).foldLeft(0.U(32.W))(_ | _)
+        def olderMask(valid: Bool, vat: UInt, mask: UInt): UInt =
+          Mux(valid && vatOlder(vat, next.vat), mask, 0.U(32.W))
+        val olderWrites = (queueWriters.map(h => olderMask(h.valid, h.bits.vat, h.bits.wintent)) ++
+          allSeqs.map(_.io.seq_hazard).map(h => olderMask(h.valid, h.bits.vat, archMask(h.bits.wintent))) ++
+          singleWriters.map(h => olderMask(h.valid, h.bits.vat, archMask(h.bits.eg_oh))))
+          .foldLeft(0.U(32.W))(_ | _)
         val queueReads = allIssQs.flatMap(_.io.hazards).map(h =>
           Mux(h.valid && vatOlder(h.bits.vat, next.vat), h.bits.rintent, 0.U(32.W)))
         val contextReads = allSeqs.map(_.io.seq_hazard).map(h =>
@@ -834,7 +991,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       counters.loadWait := diagnosticCount(s"${factory.name}_loadWait",
         seqs.map(s => s.io.busy && (s.io.rawDependencies & loadWrites).orR).reduce(_ || _))
       counters.forwardWait := diagnosticCount(s"${factory.name}_forwardWait", operands.map {
-        case (eligible, read, index) => eligible && !forwarding.io.out(index).valid &&
+        case (eligible, read, index) => eligible && !forwarded(index).valid &&
           forwardPorts(index)._1.io.rawDependencies(read.req.bits.eg) && !loadWrites(read.req.bits.eg)
       }.foldLeft(false.B)(_ || _))
       counters.idleWithWork := diagnosticCount(s"${factory.name}_idleWithWork", pendingWork && !xu.io.iss.fire)
@@ -866,7 +1023,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
             in.valid && available && !in.fire && xu.io.iss.fire
           })))
         counters.bankReservation := diagnosticCount(s"diag_${factory.name}_bankReservation",
-          seqs.map(s => s.io.pipe_write_req.request &&
+          seqs.map(s => s.io.operandsReady && s.io.pipe_write_req.request &&
             !vrf.io.vxs(flat_vxs.indexOf(s)).pipe_write_req.available).reduce(_ || _))
         counters.contextCycles := diagnosticCount(s"diag_${factory.name}_contextCycles",
           PopCount(VecInit(seqs.map(_.io.busy))))
@@ -960,19 +1117,19 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     if (factory.name == "fp_div") { io.executionPerf.divIssue := perfCount(xu.io.iss.fire) }
     for ((seq, c) <- seqs.zipWithIndex) {
       val idx = flat_vxs.indexOf(seq)
-      vrf.io.vxs(idx).pipe_write_req.request := seq.io.pipe_write_req.request
+      // A shared FU owns one return calendar. Check its registered occupancy
+      // before competing for a bank, independently of this cycle's grant.
+      vrf.io.vxs(idx).pipe_write_req.request := seq.io.pipe_write_req.request && arb.io.available(c)
+      vrf.io.vxs(idx).pipe_write_req.retry := seq.io.pipe_write_req.retry
       vrf.io.vxs(idx).pipe_write_req.bank_sel := seq.io.pipe_write_req.bank_sel
       vrf.io.vxs(idx).pipe_write_req.pipe_depth := seq.io.pipe_write_req.pipe_depth
       vrf.io.vxs(idx).pipe_write_req.oldest := seq.io.pipe_write_req.oldest
       vrf.io.vxs(idx).pipe_write_req.fire := seq.io.pipe_write_req.fire
       seq.io.pipe_write_req.available := vrf.io.vxs(idx).pipe_write_req.available
+      when(seq.io.pipe_write_req.fire) { assert(arb.io.available(c)) }
     }
   }
 
-  val frontend_rindex = Wire(new VectorReadIO)
-  val frontend_rmask  = Wire(new VectorReadIO)
-  vrf.io.frontend.rindex <> frontend_rindex
-  vrf.io.frontend.rmask <> frontend_rmask
 
   // ============================
   // Connect writes to VRF
@@ -993,6 +1150,21 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   vrf.io.load_write <> load_write
   vrf.io.loadOwner := vls.io.iss.bits.vat
 
+  // Mirror the per-bank owner only at long-latency write acceptance. Pipe
+  // writes can postpone a pending commit without replacing its owner. A new
+  // accept replaces the committed owner on that same edge, including at wrap.
+  private val returning = (vrf.io.load_write -> vrf.io.loadOwner) +:
+    vrf.io.iter_writes.zip(vrf.io.iterOwners)
+  for (bank <- pendingWrites.indices) {
+    val accepted = returning.map { case (w, _) => w.fire && vrfBank(w.bits.eg) === bank.U }
+    assert(PopCount(accepted) <= 1.U)
+    when(accepted.orR) {
+      pendingLap(bank) := Mux1H(accepted, returning.map { case (_, owner) => lapOf(owner) })
+    }
+    when(pendingWrites(bank).valid) {
+      assert(pendingLap(bank) === lapOf(pendingWrites(bank).bits.vat))
+    }
+  }
 
   io.vmu.lresp.ready := vls.io.iss.valid && load_write.ready
   vls.io.iss.ready := io.vmu.lresp.valid && load_write.ready
@@ -1009,66 +1181,48 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
 
 
   // ========================================
-  // Connect frontend index/mask access ports
-
-  val index_access_eg = getEgId(io.index_access.vrs, io.index_access.eidx, io.index_access.eew, false.B)
-  val index_access_eg_oh = UIntToOH(index_access_eg)
-  val index_access_hazard = ((allSeqs.map(_.io.seq_hazard).map { h =>
-    h.valid && ((h.bits.wintent & index_access_eg_oh) =/= 0.U)
-  } ++ allIssQs.map(_.io.hazards).flatten.map { h =>
-    h.valid && h.bits.wintent(io.index_access.vrs)
-  } ++ vxus.flatten.map(_.io.pipe_hazards).flatten.map { h =>
-    h.valid && h.bits.eg === index_access_eg
-  } ++ vxus.flatten.map(_.io.iter_hazards).flatten.map { h =>
-    h.valid && h.bits.eg === index_access_eg
-  } ++ pendingWrites.map { h =>
-    h.valid && h.bits.eg === index_access_eg
-  }).orR ||
-    vdq.io.peek.map(i => i.valid && !(i.bits.vmu && i.bits.store)).orR
-  )
-  // TODO: this conservatively assumes a index data hazard against anything in the vdq
-
-  frontend_rindex.req.valid := io.index_access.valid && !index_access_hazard
-  io.index_access.ready := frontend_rindex.req.ready && !index_access_hazard
-  frontend_rindex.req.bits.eg  := index_access_eg
-  frontend_rindex.req.bits.oldest  := false.B
-  frontend_rindex.req.bits.lastOperand := false.B
-  io.index_access.idx   := frontend_rindex.resp >> ((io.index_access.eidx << io.index_access.eew)(dLenOffBits-1,0) << 3) & eewBitMask(io.index_access.eew)
-
-  val vm_busy = Wire(Bool())
-  frontend_rmask.req.valid    := io.mask_access.valid && !vm_busy
-  frontend_rmask.req.bits.eg  := getEgId(0.U, io.mask_access.eidx, 0.U, true.B)
-  frontend_rmask.req.bits.oldest := false.B
-  frontend_rmask.req.bits.lastOperand := false.B
-  io.mask_access.ready  := frontend_rmask.req.ready && !vm_busy
-  io.mask_access.mask   := frontend_rmask.resp >> io.mask_access.eidx(log2Ceil(dLen)-1,0)
-
-  // =====================================
   // Connect VMU index/mask access ports
 
-  val vmu_index_q = Module(new Compactor(dLenB, mLenB, UInt(8.W), false))
-  val vmu_mask_q = Module(new Compactor(dLenB, mLenB, Bool(), false))
   val vgu = Module(new GatherUnit)
+  if (vParams.evuCommandSubset) {
+    // The EVU frontend emits only unmasked unit/strided memory commands.
+    // The register permutation stream and arithmetic mask operands remain live.
+    vps.io.iss.ready := vgu.io.vps.ready
+    assert(!(vps.io.iss.valid && vps.io.iss.bits.vmu))
+    assert(!io.vmu.index_pop.valid && !io.vmu.mask_pop.valid)
+    io.vmu.index_pop.ready := false.B
+    io.vmu.mask_pop.ready := false.B
+    io.vmu.index_data := 0.U.asTypeOf(io.vmu.index_data)
+    io.vmu.mask_data := 0.U.asTypeOf(io.vmu.mask_data)
+  } else {
+    val vmu_index_q = Module(new Compactor(dLenB, mLenB, UInt(8.W)))
+    val vmu_mask_q = Module(new Compactor(dLenB, mLenB, Bool()))
 
-  vmu_index_q.io.push_data      := vps.io.rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W)))
-  vmu_index_q.io.push.bits.head := vps.io.iss.bits.eidx << vps.io.iss.bits.rvs2_eew
-  vmu_index_q.io.push.bits.tail := Mux(vps.io.iss.bits.tail,
-    vps.io.iss.bits.vl << vps.io.iss.bits.rvs2_eew,
-    0.U)
+    vmu_index_q.io.push_data      := vps.io.rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W)))
+    vmu_index_q.io.push.bits.head := vps.io.iss.bits.eidx << vps.io.iss.bits.rvs2_eew
+    vmu_index_q.io.push.bits.tail := Mux(vps.io.iss.bits.tail,
+      vps.io.iss.bits.vl << vps.io.iss.bits.rvs2_eew,
+      0.U)
 
-  vmu_mask_q.io.push_data       := Mux(vps.io.iss.bits.renvm,
-    (vps.io.rvm_data >> vps.io.iss.bits.eidx(log2Ceil(dLen)-1,0))(dLenB-1,0),
-    ~(0.U(dLenB.W))
-  ).asBools
-  vmu_mask_q.io.push.bits.head  := 0.U
-  vmu_mask_q.io.push.bits.tail  := (Mux(vmu_index_q.io.push.bits.tail === 0.U, dLenB.U, vmu_index_q.io.push.bits.tail) - vmu_index_q.io.push.bits.head) >> vps.io.iss.bits.rvs2_eew
+    vmu_mask_q.io.push_data       := Mux(vps.io.iss.bits.renvm,
+      (vps.io.rvm_data >> vps.io.iss.bits.eidx(log2Ceil(dLen)-1,0))(dLenB-1,0),
+      ~(0.U(dLenB.W))
+    ).asBools
+    vmu_mask_q.io.push.bits.head  := 0.U
+    vmu_mask_q.io.push.bits.tail  := (Mux(vmu_index_q.io.push.bits.tail === 0.U, dLenB.U, vmu_index_q.io.push.bits.tail) - vmu_index_q.io.push.bits.head) >> vps.io.iss.bits.rvs2_eew
 
-  vps.io.iss.ready := Mux(vps.io.iss.bits.vmu,
-    vmu_index_q.io.push.ready && vmu_mask_q.io.push.ready,
-    vgu.io.vps.ready)
+    vps.io.iss.ready := Mux(vps.io.iss.bits.vmu,
+      vmu_index_q.io.push.ready && vmu_mask_q.io.push.ready,
+      vgu.io.vps.ready)
 
-  vmu_index_q.io.push.valid := vps.io.iss.valid && vps.io.iss.bits.vmu && vps.io.iss.bits.renv2 && vps.io.iss.ready
-  vmu_mask_q.io.push.valid  := vps.io.iss.valid && vps.io.iss.bits.vmu && vps.io.iss.bits.renvm && vps.io.iss.ready
+    vmu_index_q.io.push.valid := vps.io.iss.valid && vps.io.iss.bits.vmu && vps.io.iss.bits.renv2 && vps.io.iss.ready
+    vmu_mask_q.io.push.valid  := vps.io.iss.valid && vps.io.iss.bits.vmu && vps.io.iss.bits.renvm && vps.io.iss.ready
+
+    io.vmu.mask_pop   <> vmu_mask_q.io.pop
+    io.vmu.mask_data  := vmu_mask_q.io.pop_data
+    io.vmu.index_pop  <> vmu_index_q.io.pop
+    io.vmu.index_data := vmu_index_q.io.pop_data
+  }
 
   io.vmu.sdata.valid   := vss.io.iss.valid
   vss.io.iss.ready     := io.vmu.sdata.ready
@@ -1085,12 +1239,6 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   )
   io.vmu.sdata.bits.debug_id := vss.io.iss.bits.debug_id
 
-
-  io.vmu.mask_pop   <> vmu_mask_q.io.pop
-  io.vmu.mask_data  := vmu_mask_q.io.pop_data
-  io.vmu.index_pop  <> vmu_index_q.io.pop
-  io.vmu.index_data := vmu_index_q.io.pop_data
-
   // ==================================
   // Connect Permute-to-Execute path
 
@@ -1098,7 +1246,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   vgu.io.vps.bits.viewAsSupertype(new SpecialMicroOp) := vps.io.iss.bits
   vgu.io.vps.bits.rvs2_data := vps.io.rvs2_data
 
-  // Only the first VSU can handle permutations TODO clean this up
+  // A secondary INT context handles only permutations that bypass the stream.
   flat_vxs.foreach(_.io.vgu.slide_req.ready := false.B)
   flat_vxs.foreach(_.io.vgu.slide_data := DontCare)
   flat_vxs.foreach(_.io.vgu.gather_eidx.valid := false.B)
@@ -1163,15 +1311,6 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     seq.io.acc_fu_resp_slot := accRouter.io.routed(i).bits.slot
   }
 
-  // Clear the age tags
-  var r_idx = 0
-  def clearVat(fire: Bool, tag: UInt) = {
-    assert(r_idx < nRelease)
-    io.vat_release(r_idx).valid := fire
-    io.vat_release(r_idx).bits := tag
-    r_idx += 1
-  }
-
   val writeCompletion = Module(new WriteCompletionTracker(vParams.vatSz, flat_vxus.size + 1,
     diagnostics = vParams.diagnosticCounters))
   writeCompletion.io.tail := io.vat_tail
@@ -1186,12 +1325,12 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   writeCompletion.io.pendingWrites := pendingWrites.map { h =>
     Mux(h.valid, UIntToOH(h.bits.vat, 1 << vParams.vatSz), 0.U)
   }.reduce(_ | _)
-  clearVat(writeCompletion.io.release.valid, writeCompletion.io.release.bits)
-  clearVat(vss.io.iss.fire && vss.io.iss.bits.tail, vss.io.iss.bits.vat)
-  flat_vxus.foreach(_ => clearVat(false.B, 0.U))
+  io.vat_release(VatRelease.Writeback) := writeCompletion.io.release
+  io.vat_release(VatRelease.Store).valid := vss.io.iss.fire && vss.io.iss.bits.tail
+  io.vat_release(VatRelease.Store).bits := vss.io.iss.bits.vat
 
   // Op classes decode FP funct6 values; integer/divider FU counters are separate.
-  val opClassPaths = Set("fp_fma", "fp_cmp", "fp_exp", "fp_xx8", "fp_mxfp", "fp_bf16")
+  val opClassPaths = Set("fp_fma", "fp_cmp", "fp_exp") ++ LowpPath.names
   if (vParams.diagnosticCounters && xissParams.flatMap(_.seqs).exists(s => opClassPaths.contains(s.name))) {
     val fpSeqs = contextsByFu.zip(xissParams.flatMap(_.seqs)).collect {
       case (seqs, factory) if opClassPaths.contains(factory.name) => seqs
@@ -1295,7 +1434,11 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     fflagsByVat(vat) := Mux(io.dis.fire && io.dis.bits.vat === vat.U, 0.U, currentFflags(vat))
   }
   for (i <- 0 until nRelease) {
-    io.completion_fflags(i) := currentFflags(io.vat_release(i).bits)
+    // Read the saved flags in parallel with writeback. A late iterative
+    // grant need only join this release, not propagate through the VAT mux.
+    val releasing = io.vat_release(i).bits
+    val arriving = taggedFflags.map(f => Mux(f.valid && f.bits.vat === releasing, f.bits.flags, 0.U))
+    io.completion_fflags(i) := fflagsByVat(releasing) | arriving.reduce(_ | _)
   }
 
   val vxsatByVat = RegInit(VecInit.fill(1 << vParams.vatSz)(false.B))
@@ -1309,28 +1452,9 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     io.completion_vxsat(i) := currentVxsat(io.vat_release(i).bits)
   }
 
-  // Signalling to frontend
-  val seq_inflight_wv0 = (allSeqs.map(_.io.seq_hazard).map { h =>
-    h.valid && ((h.bits.wintent & ~(0.U(egsPerVReg.W))) =/= 0.U)
-  } ++ allIssQs.map(_.io.hazards).flatten.map { h =>
-    h.valid && h.bits.wintent(0)
-  } ++ vxus.flatten.map(_.io.pipe_hazards).flatten.map { h =>
-    h.valid && (h.bits.eg < egsPerVReg.U)
-  } ++ vxus.flatten.map(_.io.iter_hazards).flatten.map { h =>
-    h.valid && (h.bits.eg < egsPerVReg.U)
-  } ++ pendingWrites.map { h =>
-    h.valid && h.bits.eg < egsPerVReg.U
-  }).orR
-  val vdq_inflight_wv0 = vdq.io.peek.map { h =>
-    h.valid && h.bits.may_write_v0
-  }.orR
-
-  vm_busy := seq_inflight_wv0 || vdq_inflight_wv0
-  io.busy := vdq.io.deq.valid || allSeqs.map(_.io.busy).orR || vxus.flatten.map(_.io.busy).asUInt.orR ||
+  io.busy := vdq.io.deq.valid || allIssQs.map(_.io.deq.valid).orR ||
+    allSeqs.map(_.io.busy).orR || vxus.flatten.map(_.io.busy).asUInt.orR ||
     pendingWrites.map(_.valid).orR || writeCompletion.io.busy
-  io.set_vxsat := vxus.flatten.map(_.io.set_vxsat).asUInt.orR
-  io.set_fflags.valid := vxus.flatten.map(_.io.set_fflags.valid).asUInt.orR
-  io.set_fflags.bits  := vxus.flatten.map( xu => Mux(xu.io.set_fflags.valid, xu.io.set_fflags.bits, 0.U)).reduce(_|_)
 
   // Only one of these should actually be connected
   val scalar_write_arb = Module(new Arbiter(new ScalarWrite, flat_vxus.size))

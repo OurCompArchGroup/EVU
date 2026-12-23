@@ -29,31 +29,36 @@ object EvuRvvMath {
   def destinationRegisters(op: UInt, lmul: UInt): UInt =
     Mux(widening(op), doubledRegisters(lmul), registers(lmul))
 
+  // An aligned power-of-two group cannot run past v31. Its last register
+  // is the base with the low bits set, so no end-address adder is needed.
+  private[evu] def alignedGroup(reg: UInt, count: UInt): Bool =
+    !count(4) && !(reg & (count - 1.U)).orR
+
   def validGroups(op: UInt, dest: UInt, source1: UInt, source2: UInt, lmul: UInt): Bool = {
     val destCount = destinationRegisters(op, lmul)
     val sourceCount = sourceRegisters(op, lmul)
-    def aligned(reg: UInt, count: UInt): Bool =
-      count <= 8.U && (reg & (count - 1.U)) === 0.U && (reg +& count) <= 32.U
-    val overlap = dest < (source2 +& sourceCount) && source2 < (dest +& destCount)
-    val wideSourceAtTop = (source2 +& sourceCount) === (dest +& destCount)
+    val destLow = destCount - 1.U
+    val sourceLow = sourceCount - 1.U
+    val overlap = !((dest ^ source2) & ~(destLow | sourceLow)).orR
+    val wideSourceAtTop = (source2 | sourceLow) === (dest | destLow)
     val overlapLegal = !overlap || Mux(narrowing(op), dest === source2,
       Mux(widening(op), !lmul(2) && wideSourceAtTop,
         Mux(extending(op), !lmul(2) && lmul =/= 0.U && wideSourceAtTop, true.B)))
     lmul =/= 4.U && !(extending(op) && lmul === 5.U) &&
-      aligned(dest, destCount) && aligned(source2, sourceCount) && overlapLegal &&
-      Mux(unary(op), source1 === 0.U, immediate(op) || aligned(source1, registers(lmul)))
+      alignedGroup(dest, destCount) && alignedGroup(source2, sourceCount) && overlapLegal &&
+      Mux(unary(op), source1 === 0.U, immediate(op) || alignedGroup(source1, registers(lmul)))
   }
 
   def encode(cmd: EvuCommand): UInt = {
     val op = cmd.opcode
     val conversion = Seq(EvuOpcode.FWCvtFF, EvuOpcode.FNCvtFF, EvuOpcode.FCvtXF,
       EvuOpcode.FCvtFX).map(op === _).reduce(_ || _)
-    val funct6 = MuxCase(OPFFunct6.funary1.asUInt, Seq(
-      (op === EvuOpcode.FSgnjX) -> OPFFunct6.fsgnjx.asUInt,
-      conversion -> OPFFunct6.funary0.asUInt,
-      extending(op) -> OPMFunct6.xunary0.asUInt,
-      (op === EvuOpcode.NClipImm) -> OPIFunct6.nclip.asUInt,
-      (op === EvuOpcode.NSrlImm) -> OPIFunct6.nsrl.asUInt))
+    val funct6 = MuxCase(OPFFunct6.funary1.litValue.U(6.W), Seq(
+      (op === EvuOpcode.FSgnjX) -> OPFFunct6.fsgnjx.litValue.U(6.W),
+      conversion -> OPFFunct6.funary0.litValue.U(6.W),
+      extending(op) -> OPMFunct6.xunary0.litValue.U(6.W),
+      (op === EvuOpcode.NClipImm) -> OPIFunct6.nclip.litValue.U(6.W),
+      (op === EvuOpcode.NSrlImm) -> OPIFunct6.nsrl.litValue.U(6.W)))
     val selector = MuxLookup(op, cmd.vs1)(Seq(
       EvuOpcode.FSqrt -> 0.U(5.W), EvuOpcode.FRSqrt7 -> 4.U(5.W), EvuOpcode.FRec7 -> 5.U(5.W),
       EvuOpcode.FWCvtFF -> 12.U(5.W), EvuOpcode.FNCvtFF -> 20.U(5.W),

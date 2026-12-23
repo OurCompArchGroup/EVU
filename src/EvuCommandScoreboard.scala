@@ -31,23 +31,33 @@ class EvuCommandScoreboard(p: EvuParams) extends Module {
   private val writes = Reg(Vec(p.commandDepth, UInt(p.vectorRegs.W)))
   private val chainable = Reg(Vec(p.commandDepth, Bool()))
   private val memoryJobs = RegInit(VecInit.fill(p.commandDepth)(false.B))
-  val memoryCount = PopCount(memoryJobs)
+  // The request arbiter and dispatch both need the pre-edge occupancy.
+  // Keep the 32-way population count off both paths.
+  private val memoryCount = RegInit(0.U(log2Ceil(p.memoryCommandDepth + 1).W))
   val memoryLive = memoryCount =/= 0.U
   io.memoryOutstanding := memoryCount
-  val busyReads = valid.zip(reads).map { case (v, m) => Mux(v, m, 0.U) }.reduce(_ | _)
-  val busyWrites = valid.zip(writes).map { case (v, m) => Mux(v, m, 0.U) }.reduce(_ | _)
+  private def occupied(owners: Seq[Bool], masks: Seq[UInt]): UInt =
+    owners.zip(masks).map { case (v, m) => Mux(v, m, 0.U) }.reduce(_ | _)
+  val busyWrites = occupied(valid, writes)
   // Only an accepted completion of a live memory owner returns credit.
   // Keep its register reservation through this cycle; Saturn still checks EG
   // dependencies when an independent successor uses the returned credit.
   val memoryRelease = io.release.valid && valid(io.release.bits) && memoryJobs(io.release.bits)
-  val ordered = !io.isMemory || memoryCount < p.memoryCommandDepth.U || memoryRelease
-  val protectedJobs = valid.zip(chainable).map { case (v, c) =>
-    v && !(p.egChaining.B && io.chainable && c)
+  val memoryAccept = io.accept && io.isMemory
+  when(memoryAccept =/= memoryRelease) {
+    memoryCount := Mux(memoryAccept, memoryCount + 1.U, memoryCount - 1.U)
   }
-  val protectedReads = protectedJobs.zip(reads).map { case (v, m) => Mux(v, m, 0.U) }.reduce(_ | _)
-  val protectedWrites = protectedJobs.zip(writes).map { case (v, m) => Mux(v, m, 0.U) }.reduce(_ | _)
-  val independent = !(io.readMask & protectedWrites).orR &&
-    !(io.writeMask & (protectedReads | protectedWrites)).orR
+  val ordered = !io.isMemory || memoryCount < p.memoryCommandDepth.U || memoryRelease
+  // Build both hazard summaries from registered owners. The incoming
+  // command selects a result, instead of qualifying every reservation row.
+  private def hazard(r: UInt, w: UInt): Bool =
+    (io.readMask & w).orR || (io.writeMask & (r | w)).orR
+  val fullHazard = hazard(occupied(valid, reads), busyWrites)
+  val independent = if (p.egChaining) {
+    val protectedJobs = valid.zip(chainable).map { case (v, c) => v && !c }
+    val protectedHazard = hazard(occupied(protectedJobs, reads), occupied(protectedJobs, writes))
+    !Mux(io.chainable, protectedHazard, fullHazard)
+  } else !fullHazard
   io.allowed := ordered && independent && !io.flush
   io.busy := valid.asUInt.orR
   io.busyWriteMask := busyWrites
@@ -73,7 +83,9 @@ class EvuCommandScoreboard(p: EvuParams) extends Module {
     memoryJobs(io.jobId) := io.isMemory
   }
   assert(memoryCount <= p.memoryCommandDepth.U, "EVU memory command window overflow")
+  assert(memoryCount === PopCount(memoryJobs), "EVU memory credit count disagrees with live owners")
   when(io.flush) {
+    memoryCount := 0.U
     valid.foreach(_ := false.B)
     memoryJobs.foreach(_ := false.B)
     orderStalls := 0.U

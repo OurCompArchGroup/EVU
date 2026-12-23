@@ -2,9 +2,9 @@ package xiangshan.evu
 
 import chisel3._
 import chisel3.experimental.dataview._
-import chisel3.util.log2Ceil
+import chisel3.util.{isPow2, log2Ceil}
 
-/** Parameters for the first external long-vector integration slice. */
+/** XSAI command window, vector backend and HBL2 interface parameters. */
 case class EvuParams(
     enable:          Boolean = false,
     enableDifftest:   Boolean = false,
@@ -25,6 +25,7 @@ case class EvuParams(
     maxMemOutstanding:  Int = 8,
     memoryCommandDepth: Int = 4,
     commandDepth:       Int = 32,
+    // Allow chainable commands to defer dependencies to Saturn's EG scoreboard.
     egChaining: Boolean = true,
     vmuLineCoalescing: Boolean = true,
     splitFpIssue: Boolean = true,
@@ -46,12 +47,12 @@ case class EvuParams(
     matrixOperandFormats: Boolean = false,
     packedE4M3Product: Boolean = false
 ) {
+  require(!enable || scalarInstructions, "EVU ABI v2 requires the complete E0 math group (EVCAP[28])")
   require(!matrixOperandFormats || (splitFpIssue && vlenBits == 4096 && dlenBits == 512))
   require(!packedE4M3Product || (splitFpIssue && vlenBits == 4096 && dlenBits == 512))
-  require(vlenBits > 0 && vlenBits   % 8 == 0)
-  require(dlenBits > 0 && dlenBits   % 8 == 0 && vlenBits > dlenBits && vlenBits % dlenBits == 0)
-  require(mlenBits >= 16 && mlenBits % 8 == 0 && mlenBits <= dlenBits && dlenBits % mlenBits == 0)
-  require(((mlenBits / 8) & ((mlenBits / 8) - 1)) == 0)
+  require(dlenBits >= 64 && isPow2(dlenBits))
+  require(vlenBits > dlenBits && isPow2(vlenBits), "EG addresses concatenate the register and group indices")
+  require(mlenBits >= 64 && mlenBits <= 512 && mlenBits <= dlenBits && isPow2(mlenBits))
   require(vectorRegs == 32, "The xv.* instruction format addresses 32 EVU registers")
   require(lanes > 0 && dlenBits % lanes == 0)
   // Each 64-bit lane slice packs byte, halfword or word elements.
@@ -74,9 +75,7 @@ case class EvuParams(
   require(reductionContexts >= 1 && reductionContexts <= 4)
   require(fmaOrdinaryContexts >= 1 && fmaOrdinaryContexts <= 2)
 
-  val vrfBankCount: Int = vrfBanks
   val vlenBytes:     Int = vlenBits / 8
-  val dlenBytes:     Int = dlenBits / 8
   val mlenBytes:     Int = mlenBits / 8
   val memoryTagWidth: Int = log2Ceil(maxMemOutstanding)
   val regIndexWidth: Int = log2Ceil(vectorRegs)
@@ -113,11 +112,9 @@ class EvuCommand(p: EvuParams) extends Bundle {
   val vs2    = UInt(p.regIndexWidth.W)
   val vl     = UInt(log2Ceil(p.vlenBits + 1).W)
   val base   = UInt(64.W)
+  // Standalone port only: 0 selects contiguous access, otherwise a positive byte stride.
   val stride = SInt(32.W)
-  val length = UInt(32.W)
   val aux    = UInt(8.W)
-  val write  = Bool()
-  val chain  = Bool()
   val jobId  = UInt(log2Ceil(p.commandDepth).W)
   val epoch  = UInt(2.W)
   val pageMap = new EvuPageMap(p)

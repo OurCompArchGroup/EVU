@@ -77,8 +77,9 @@ object EvuVectorParameters {
       memoryWidth: Int,
       params: VectorParams = VectorParams.lgvParams
   ): Parameters = {
-    require(vectorLength >= datapathWidth && vectorLength % datapathWidth == 0)
-    require(datapathWidth >= memoryWidth && datapathWidth % memoryWidth == 0)
+    require(datapathWidth > 0 && vectorLength >= datapathWidth && vectorLength % datapathWidth == 0 &&
+      chisel3.util.isPow2(vectorLength / datapathWidth))
+    require(memoryWidth > 0 && datapathWidth >= memoryWidth && datapathWidth % memoryWidth == 0)
     base.alterPartial {
       case TileKey => XSAIVectorTileParams(XSAIVectorCoreParams(vectorLength, memoryWidth))
       case VectorParamsKey => params.copy(dLen = datapathWidth, mLen = memoryWidth)
