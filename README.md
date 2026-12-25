@@ -1,9 +1,17 @@
 # EVU
 
 EVU is the external vector unit in XSAI. Start at [EvuTop](src/EvuTop.scala)
-for command admission, memory requests and completion. [EvuVectorBackend](src/EvuVectorBackend.scala)
-connects commands to the [queues and register file](src/backend),
-[execution units](src/exu) and [memory pipelines](src/mem).
+for command admission, memory requests and completion. Follow a command through
+[EvuVectorBackend](src/backend/EvuVectorBackend.scala) into the vector pipeline.
+
+| Component | Source | Suites |
+| --- | --- | --- |
+| Top and configuration | [EvuTop](src/EvuTop.scala), [parameters and CSRs](src/config) | [top](test/top), [config](test/config) |
+| Instruction encoding and decode | [insns](src/insns) | [insns](test/insns) |
+| Command lifetime | [control](src/control), [dispatch](src/frontend) | [control](test/control) |
+| Vector backend | [issue](src/backend/issue), [sequencers](src/backend/seq), [register file and forwarding](src/backend/vrf) | [VRF and forwarding](test/backend/vrf) |
+| Execution | [integer](src/exu/int), [floating point](src/exu/fp), [mask and permute](src/exu) | [FP](test/exu/fp), [conversion and reference models](test/exu/fp/cvt) |
+| Memory | [address checks](src/mem/preflight), [VMU and HBL2](src/mem) | [preflight](test/mem/preflight), [memory](test/mem) |
 
 ## Build in XSAI
 
@@ -30,11 +38,10 @@ byte write enables in the technology flow.
 the emulator live in XSAI. Instruction acceptance uses the project NEMU
 reference on the same guest and initial state.
 
-## Licenses
+## Third-party notices
 
 Copyright (c) 2026, XiangShan EVU contributors.
 
-This repository is licensed under the [Mulan Permissive Software License, Version 2](LICENSES/LICENSE.MulanPSL2).
-Saturn-derived code carries the [BSD 3-Clause notice](LICENSES/LICENSE.Saturn).
-The original import from XSAI `f00028c3f` also carries the Rocket Chip [SiFive notice](LICENSES/LICENSE.SiFive).
+Saturn-derived code carries the [BSD 3-Clause notice](LICENSE.Saturn).
+The original import from XSAI `f00028c3f` also carries the Rocket Chip [SiFive notice](LICENSE.SiFive).
 
