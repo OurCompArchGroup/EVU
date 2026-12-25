@@ -38,7 +38,7 @@ object EvuCSRs {
       EvuLowPrecision.entries.filter(e => e.opcode != EvuLowPrecision.packedProductOpcode || p.packedE4M3Product)
         .map(_.capabilityBit).distinct.map(bit => BigInt(1) << bit).reduce(_ | _) |
       (if (EvuBlock.supported(p)) BigInt(1) << 30 else BigInt(0)) |
-      (if (p.matrixOperandFormats) BigInt(1) << 36 else BigInt(0))
+      (if (p.matrixOperandFormats) (BigInt(1) << 36) | (BigInt(1) << 39) else BigInt(0))
 }
 
 /** Shared by scalar VL writeback and the authoritative retired CSR update. */

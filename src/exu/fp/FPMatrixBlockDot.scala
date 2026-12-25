@@ -11,8 +11,8 @@ case object FPMatrixBlockDotFactory extends FunctionalUnitFactory {
   def generate(implicit p: Parameters) = new FPMatrixBlockDot
 }
 
-/** Family 7 modes 24..26 bind a G32 operand pair and a three-word accumulator.
-  * One register group supplies four consecutive eight-pair beats.
+/** A and B each supply one group. D holds the FP32 seed and two scale bytes.
+  * The sequencer issues one EG; the descriptor retains the logical K count.
   */
 class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   require(dLen == 512 && vParams.matrixOperandFormats)
@@ -23,7 +23,12 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   dot.io.flush := reset.asBool
   dot.io.cmd.valid := io.iss.valid
   dot.io.cmd.bits.format := MuxLookup(mode, BlockDotFormat.mxInt4)(Seq(
-    25.U -> BlockDotFormat.mxE2M3, 26.U -> BlockDotFormat.mxE3M2))
+    25.U -> BlockDotFormat.mxE2M3, 26.U -> BlockDotFormat.mxE3M2,
+    EvuNative.nvFp4Dot.U -> BlockDotFormat.nvFp4,
+    EvuNative.mxFp4Dot.U -> BlockDotFormat.mxFp4,
+    EvuNative.mxInt4Q2Dot.U -> BlockDotFormat.mxInt4Q2,
+    EvuNative.mxE5M2Dot.U -> BlockDotFormat.mxE5M2,
+    EvuNative.mxE4M3Dot.U -> BlockDotFormat.mxE4M3))
   dot.io.cmd.bits.seed := metadata(0)
   dot.io.cmd.bits.scaleA := metadata(1)(7, 0)
   dot.io.cmd.bits.scaleW := metadata(2)(7, 0)
@@ -33,12 +38,12 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   private def chunk(data: UInt): UInt = {
     val bytes = data(255, 0).asTypeOf(Vec(4, UInt(64.W)))
     val nibbles = data(127, 0).asTypeOf(Vec(4, UInt(32.W)))
-    Mux(EvuNative.mode(op.scalar) === 24.U, nibbles(beat), bytes(beat))
+    Mux(EvuNative.nibbleDot(EvuNative.mode(op.scalar)), nibbles(beat), bytes(beat))
   }
   dot.io.in.valid := valid
   dot.io.in.bits.a := chunk(op.rvs2_data)
   dot.io.in.bits.w := chunk(op.rvs1_data)
-  dot.io.in.bits.mask := "hff".U
+  dot.io.in.bits.mask := VecInit.tabulate(8)(i => Cat(beat, i.U(3.W)) < EvuNative.dotCount(op.scalar)).asUInt
   when(io.iss.valid) { beat := 0.U }.elsewhen(dot.io.in.fire) { beat := beat + 1.U }
 
   io.write.valid := valid && dot.io.out.valid

@@ -61,7 +61,7 @@ object EvuOpClass {
     val conversion = EvuLowPrecision.backend(op.funct3, op.funct6, op.rs1) &&
       !EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)
     // Descriptor commands use a full EG internally, even for a partial conversion.
-    // A dot produces one FP32 accumulator, regardless of its 32 input pairs.
+    // A dot produces one FP32 accumulator, including a partial K group.
     val lanes = Mux(conversion, lowp, ordinary)
     if (sew == 2) Mux(EvuNative.isConvertOp(op.funct3, op.funct6), EvuNative.operandCount(op.scalar),
       Mux(EvuNative.isDotOp(op.funct3, op.funct6), 1.U, lanes)) else lanes
