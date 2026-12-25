@@ -33,16 +33,27 @@ data. Keep one scale byte per row and K group in a separate plane.
 
 Modes 29/30 convert MXINT4 q/4 (VL 1–16); 27/28 retain signed q.
 [MatrixBlockDot](src/exu/fp/FPMatrixBlockDot.scala) updates **one FP32 output**
-per instruction (e32/m1, VSTART=0, VL=valid K). Software supplies A and B
-in two source vectors and the seed and scale bytes in words 0, 1 and 2 of
-a distinct destination. Only word 0 changes. Loop over M and N and carry it
-across K groups. A 2×3×37 MXFP4 fringe takes 12 dots (6 outputs × 2 groups,
-32 + 5). This suits short projections and irregular edges. For dense tiles,
-CUTE loads payloads
-and scales separately into matching TRs and runs scaled MMACC. The engines
-share the layout via memory; their reduction order and rounding can differ.
+per instruction (e32/m1, starts at element 0, VL=valid K). Software supplies A and B
+in `vs2` and `descriptor[4:0]`. A distinct destination holds the FP32 seed in
+word 0 and the A/B scales in the low bytes of words 1/2. Only word 0 changes.
+A 2×3×37 MXFP4 projection takes 12 dots (6 outputs × 2 groups, 32 + 5).
+
+CUTE also supports partial tiles. For a few outputs, keeping a quantized
+activation and the FP32 sums in the VRF lets EVU apply bias, BF16 conversion
+and residual addition without publishing the activation or reloading ACC
+results. As M or N grows, CUTE can reuse operands across the array. It loads
+payloads and scales separately into matching TRs and runs scaled MMACC.
+For N < 16 the current CUTE projection helper pads B with zero rows and unit
+scales and computes 16 columns for one complete 64-byte FP32 ACC store per row.
+The engines share the layout via memory; reduction order and rounding can differ.
 Drain EVU stores before `mfence` and the matrix loads. Wait for the matrix
 store's `mrelease`/`macquire` before an EVU epilogue.
+
+For a dense 1×4×32 MXFP4 example on single-core packed XSAI (no accelerator
+CDC), prepacked GEMM took 761.5 cycles on EVU vs 501.5 on CUTE. Including
+activation quantization, bias, BF16 conversion, residual and synchronized
+writeback reversed the result: 795 vs 1,015 cycles (median of six warm runs,
+weights prepacked). Measure the whole operator before choosing an engine.
 
 ## Timing snapshot
 
@@ -50,7 +61,7 @@ store's `mrelease`/`macquire` before an EVU epilogue.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-Last measured: v19 (`082b2f7`, packed `EvuTop`, 32 CM2 VRF banks), DC H300 ULVT at TT
+Whole-unit baseline: v19 (`082b2f7`, packed `EvuTop`, 32 CM2 VRF banks), DC H300 ULVT at TT
 0.85 V / 85 °C, ideal clocks, zero wire load. Compiled at 400 ps with 100 ps
 setup uncertainty; re-reported the same netlist at 500 ps with 100 ps uncertainty.
 
@@ -59,8 +70,12 @@ setup uncertainty; re-reported the same netlist at 500 ps with 100 ps uncertaint
 | Setup | −3.635 ps | −5.66 ns | 2,884 |
 | Hold (VRF SRAM D/ADR) | −35.458 ps | −69.275 ns | 2,216 |
 
-The scaled-dot extension is pending synthesis. These are pre-layout results;
-physical timing closure is still open.
+Local DC for `5bdf6b5` + YunSuan `43865c4` (same setup constraints, 50 ps
+I/O delays) found zero setup violations in `FPMatrixBlockDot` and
+`FPLowpConvertPipe` (+100.008 and +100.001 ps at 2 GHz, respectively).
+Cell areas changed from 1,405.86 to 2,776.82 and
+11,157.02 to 11,237.32 µm² respectively. The updated whole-unit run is
+pending. These are pre-layout estimates, not physical timing signoff.
 
 ## Build in XSAI
 
