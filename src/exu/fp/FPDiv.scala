@@ -473,7 +473,9 @@ class FPDivSqrt(implicit p: Parameters)
   io.stall := valid
   last := launch || (!running && io.write.fire)
 
-  io.set_fflags.valid := io.write.fire && (wideReturn || !vfclass_inst)
+  // Masked estimates and half-precision divides still return a completion.
+  // Only an active scalar result can contribute exceptions to its VAT.
+  io.set_fflags.valid := io.write.fire && (wideReturn || (!vfclass_inst && op.wmask.orR))
   io.set_fflags.bits := Mux(wideReturn, wideFlags, flags)
 
 

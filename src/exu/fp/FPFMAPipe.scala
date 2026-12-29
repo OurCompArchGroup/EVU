@@ -86,7 +86,12 @@ class SegmentedFMAPipe(implicit p: Parameters) extends FMAPipe()(p) {
     widen.io.in := Mux(active, in, 0.U)
     widen.io.roundingMode := io.frm
     widen.io.detectTininess := hardfloat.consts.tininess_afterRounding
-    widen.io.out
+    // Internal precision expansion is not an architectural conversion.
+    // The recoded significand widens exactly; preserve its signaling bit
+    // so the FMA itself raises NV only for operands it actually consumes.
+    require(inT.sig < outT.sig && inT.exp < outT.exp)
+    Cat(widen.io.out(outT.recodedWidth-1, outT.sig-1),
+      in(inT.sig-2, 0), 0.U((outT.sig - inT.sig).W))
   }
 
   val sfma_valid = io.valid && io.eew === 2.U
@@ -239,7 +244,8 @@ case object FPFMAFactory extends FunctionalUnitFactory {
   val normalLatency = arithmeticDepth + 1
   val packLatency = arithmeticDepth + FPLowpConvertFactory.packLatency
   require(normalLatency < packLatency && packLatency <= (1 << PipelineStagesMinus1.width))
-  def arithmetic = Seq(FADD.VV, FSUB.VV, FMUL.VV, FMACC.VV, FREDUSUM.VV)
+  def arithmetic = Seq(FADD.VV, FADD.VF, FSUB.VV, FSUB.VF, FMUL.VV, FMUL.VF,
+    FMACC.VV, FMACC.VF, FREDUSUM.VV, FREDOSUM.VV)
     .flatMap(_.restrictSEW(1, 2)).map(_.pipelined(normalLatency))
   def insns = arithmetic :+ xiangshan.evu.EvuBlock.instruction(true).pipelined(packLatency)
   def generate(implicit p: Parameters) = new FPFMAPipe
@@ -278,7 +284,7 @@ class FPFMAPipe(implicit p: Parameters)
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(laneCount, UInt(64.W)))
 
   // EvuVectorBackend emits equal-width FADD/FSUB, FMUL, FMACC and
-  // FREDUSUM. PACK is an FP32 multiply. FWCVT goes to FPConv, not here.
+  // FREDUSUM/FREDOSUM. PACK is an FP32 multiply. FWCVT goes to FPConv.
   when(io.pipe(0).valid) {
     assert(packMultiply === packing(io.pipe(0).bits))
     assert(!ctrl_widen_vs1 && !ctrl_widen_vs2, "Unexpected widening EVU FMA")
@@ -323,9 +329,13 @@ class FPFMAPipe(implicit p: Parameters)
   io.write.valid := normalWrite
   io.write.bits.eg := ordinary.bits.wvd_eg
   io.write.bits.mask := FillInterleaved(8, ordinary.bits.wmask)
-  io.write.bits.data := RegEnable(rounded, capture)
+  // Final ordered sum, or no active input: copy acc[0] without an extra
+  // FP operation. The mask selects only the low SEW bits of the result.
+  val copySeed = ordinary.bits.acc_copy || ordinary.bits.acc_empty
+  val result = RegEnable(rounded, capture)
+  io.write.bits.data := Cat(result(dLen-1, 32), Mux(copySeed, ordinary.bits.rvs2_data(31, 0), result(31, 0)))
   io.set_fflags.valid := normalWrite
-  io.set_fflags.bits := RegEnable(maskedFlags, capture)
+  io.set_fflags.bits := Mux(copySeed, 0.U, RegEnable(maskedFlags, capture))
   // A PACK product can leave while the previous normal result writes back.
   val converting = mid.valid && packing(mid.bits)
   // FMA tokens advance every cycle, including bubbles. Carry the selected

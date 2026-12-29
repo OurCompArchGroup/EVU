@@ -152,6 +152,27 @@ object ByteWriteMask {
   def expand(mask: UInt): UInt = FillInterleaved(8, mask)
 }
 
+/** Comparisons generate one bit per active element. Each execution group
+  * owns disjoint complete mask bytes (up to a partial final byte). Merge
+  * inactive bits from vd here, leaving SRAM and forwarding byte granular.
+  */
+object MaskResult {
+  def write(dst: VectorWrite, op: ExecuteMicroOpWithData, repeated: UInt): Unit = {
+    val width = dst.mask.getWidth
+    val active = VecInit.tabulate(3) { e =>
+      val count = width >> (3 + e)
+      val selected = VecInit(op.wmask.asBools.grouped(1 << e).map(_.head).toSeq).asUInt
+      val group = op.eidx(log2Ceil(width)-1, log2Ceil(count))
+      Fill(width/count, selected) & FillInterleaved(count, UIntToOH(group, width/count))
+    }(op.vd_eew)
+    merge(dst, op, repeated, active)
+  }
+  def merge(dst: VectorWrite, op: ExecuteMicroOpWithData, repeated: UInt, active: UInt): Unit = {
+    dst.mask := ByteWriteMask.expand(VecInit(active.asBools.grouped(8).map(_.reduce(_ || _)).toSeq).asUInt)
+    dst.data := (active & repeated) | (~active & op.rvd_data)
+  }
+}
+
 class ByteMaskedVectorWrite(writeBits: Int)(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val eg = UInt(log2Ceil(32 * vLen / writeBits).W)
   val data = UInt(writeBits.W)

@@ -21,6 +21,7 @@ class EvuVectorSubsystem(implicit p: Parameters)
     with HasVectorParams {
   val io = IO(new Bundle {
     val issue = Flipped(Decoupled(new VectorIssueInst))
+    val retiredRead = Flipped(new VectorReadIO)
     val dmem = new VectorMemIO
     val completed = Output(Vec(nRelease, Valid(UInt(vParams.vatSz.W))))
     val completionVat = Input(Valid(UInt(vParams.vatSz.W)))
@@ -39,6 +40,7 @@ class EvuVectorSubsystem(implicit p: Parameters)
 
   private val dispatcher = Module(new VectorDispatcher)
   private val backend = Module(new VectorBackend)
+  backend.io.retiredRead <> io.retiredRead
   private val vmu = Module(new VectorMemUnit)
 
   // In EvuTop, issue already owns a command ID and (for memory) a page

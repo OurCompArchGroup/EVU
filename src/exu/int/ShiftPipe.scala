@@ -136,7 +136,7 @@ class ShiftArray(dLenB: Int) extends Module {
   io.set_vxsat := Mux(narrowing_pipe, Fill(2, Mux(in_eew_pipe === 2.U, sat16, sat8)), 0.U)
 }
 case object ShiftPipeFactory extends FunctionalUnitFactory {
-  def insns = (Seq(SLL.VV, SRL.VV, SRA.VV).flatMap(_.restrictSEW(0, 1, 2)) ++
+  def insns = (Seq(SLL, SRL, SRA).flatMap(i => Seq(i.VV, i.VX, i.VI)).flatMap(_.restrictSEW(0, 1, 2)) ++
     Seq(NSRL.VI, NCLIP.VI).flatMap(_.restrictSEW(0, 1))).map(_.pipelined(2))
   def generate(implicit p: Parameters) = new ShiftPipe
 }
@@ -155,11 +155,12 @@ class ShiftPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
   io.stall := false.B
 
   val shift_arr = Module(new ShiftArray(dLenB))
-  // EVU supports equal-width VV and narrowing NSRL.VI / NCLIP.VI only.
+  // Equal-width shifts use the normal vector/scalar operand. A narrowing
+  // immediate instead uses the wider input element spacing.
   // Each shifter consumes the low 3/4/5 bits of its element. Replicate
   // the immediate per byte so neither the width nor eidx selects a half.
   val op = io.pipe(0).bits
-  val narrowImm = op.funct3 === VectorConsts.OPIVI
+  val narrowImm = op.funct3 === VectorConsts.OPIVI && op.funct6(2) && op.funct6(3)
   shift_arr.io.in_eew := rvs2_eew
   shift_arr.io.in := op.rvs2_data
   shift_arr.io.shamt := Mux(narrowImm, Fill(dLenB, op.rs1.pad(8)), op.rvs1_data)

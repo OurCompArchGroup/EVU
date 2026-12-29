@@ -185,13 +185,12 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   val acc_merge = Reg(Bool())
   val acc_merge_id = Reg(UInt(2.W))
   val acc_stream_groups = Reg(UInt(3.W))
-  val minmax_input_seen = RegInit(false.B)
+  val acc_input_seen = RegInit(false.B)
 
-  val acc_copy = elementwise
-  val fp32_minmax = inst.isOpf && vd_eew === 2.U &&
-    inst.opff6.isOneOf(OPFFunct6.fredmin, OPFFunct6.fredmax)
-  val acc_tree = fp32_minmax && acc_fold
-  val acc_empty = fp32_minmax && acc_fold && !minmax_input_seen
+  val acc_copy = elementwise && acc_fold
+  val fp_minmax = inst.opff6.isOneOf(OPFFunct6.fredmin, OPFFunct6.fredmax)
+  val acc_tree = fp_minmax && vd_eew === 2.U && acc_fold
+  val acc_empty = parallel_acc && acc_fold && !acc_input_seen
   val acc_last = acc_tree || acc_empty || acc_fold_id + 1.U === log2Ceil(dLenB).U - vd_eew || acc_copy
   val effective_pipe_stages = Mux(acc_direct, VectorFastPaths.minMaxLatency(dLen).U,
     Mux(acc_tree, (VectorFastPaths.minMaxLatency(dLen) - 1).U, pipe_stages))
@@ -300,7 +299,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
       VectorFastPaths.singleGroupSlide(dis_inst, dLen)
     val dis_direct_slide = dis_aligned_slide || dis_group_slide
     val dis_tail         = dis_next_eidx === dis_vl
-    val vdEmul = dis_inst.registerEmul(dis_inst.wide_vd)
+    val vdEmul = Mux(dis_inst.writes_mask, 0.U, dis_inst.registerEmul(dis_inst.wide_vd))
     val vs1Emul = Mux(dis_inst.reads_vs1_mask, 0.U, dis_inst.registerEmul(false.B))
     val vs2Emul = Mux(dis_inst.reads_vs2_mask, 0.U, dis_inst.registerEmul(dis_inst.wide_vs2, dis_inst.extendsSource2))
     val dis_eff_vl        = WireInit(dis_inst.vconfig.vl)
@@ -331,24 +330,27 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
     val dis_incr_eew = Cat(wide, Mux(wide, dis_widths.map(_.andR).reduce(_ || _),
       dis_widths.map(_(0)).reduce(_ || _)))
 
-    val dis_exp2 = dis_inst.isOpf && dis_inst.opff6 === OPFFunct6.funary1 &&
-      dis_inst.rs1 === FEXP2_V.selector.U
-    val dis_start = if (!usesPerm && !supportsExp2) 0.U else
-      Mux(dis_aligned_slide && dis_slide_up, dis_slide_offset, Mux(dis_exp2, dis_inst.vstart, 0.U))
-    assert(dis_inst.vstart === 0.U || dis_exp2)
-    if (!supportsExp2) { assert(dis_inst.vstart === 0.U) }
+    // The native frontend permits restart for equal-width element streams.
+    // Dedicated contexts keep the constant zero start and simple increment.
+    val canRestart = !restrictedInteger && !reductionOnly && lowpEntries.isEmpty
+    val start = if (canRestart) dis_inst.vstart else 0.U
+    val dis_start = Mux(dis_aligned_slide && dis_slide_up, dis_slide_offset, start)
+    when(dis_inst.vstart.orR) {
+      assert(canRestart.B && !dis_inst.reduction && !dis_slide && !dis_inst.wide_vd &&
+        !dis_inst.wide_vs2 && !dis_ctrl.bool(Elementwise))
+    }
     valid         := true.B
     inst          := dis_inst
     inst.renv1    := dis_inst.renv1 || dis_direct_minmax
     inst.renv2    := dis_inst.renv2 || dis_direct_slide
     eidx          := dis_start
-    // Only slide-up and EXP2 can start away from zero. Both are ordinary
-    // elements (no reduction, packed layout or mask destination).
+    // Every nonzero start here uses ordinary elements at SEW.
     wvd_eg := getEgId(dis_inst.rd, dis_start, dis_sew, false.B)
     streamVs2.foreach { eg =>
       // Aligned slide-up starts at destination offset but reads source 0.
       // Prepare slide-down in parallel with the expensive alignment check.
-      eg := getEgId(dis_inst.rs2, dis_uscalar(log2Ceil(maxVLMax), 0), dis_sew, false.B)
+      eg := getEgId(dis_inst.rs2, Mux(dis_inst.vstart.orR, start,
+        dis_uscalar(log2Ceil(maxVLMax), 0)), dis_sew, false.B)
     }
     val firstOnly = dis_inst.firstEgOnly
     wvd_mask      := initialMask(dis_inst.rd, vdEmul, dis_inst.wvd, firstOnly || dis_inst.reduction)
@@ -364,7 +366,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
     parallel_acc  := dis_inst.opff6.isOneOf(OPFFunct6.fredusum, OPFFunct6.fredmin, OPFFunct6.fredmax)
     acc_stream_slot := 0.U
     acc_stream_groups := 0.U
-    minmax_input_seen := false.B
+    acc_input_seen := false.B
     acc_merge     := false.B
     acc_merge_id  := 1.U
     sets_wmask    := dis_ctrl.bool(SetsWMask)
@@ -385,18 +387,16 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
     lastIndex     := dis_eff_vl - 1.U
     incr_eew      := dis_incr_eew
     // For zero-start streams, clamp the four constant group sizes to VL in
-    // parallel with width decode. Only slide and EXP2 need an index adder.
+    // parallel with width decode. The restart path is selected independently.
     val first = VecInit.tabulate(4)(eew => min(dis_eff_vl, (dLenB >> eew).U))
     next_eidx := Mux(dis_ctrl.bool(Elementwise), min(dis_eff_vl, 1.U),
       Mux(dis_increments_as_mask, min(dis_eff_vl, dLen.U), first(dis_incr_eew)))
-    if (usesPerm || supportsExp2) {
-      // Compute each possible nonzero start before the slide / EXP2 decode
-      // resolves. Both instructions advance regular groups at SEW.
+    if (usesPerm || canRestart) {
       def firstAfter(start: UInt): UInt = VecInit.tabulate(4) { eew =>
         val shift = dLenOffBits - eew
         min(dis_vl, ((start >> shift) +& 1.U) << shift)
       }(dis_sew(1, 0))
-      if (supportsExp2) { when(dis_exp2) { next_eidx := firstAfter(dis_inst.vstart) } }
+      if (canRestart) { when(dis_inst.vstart.orR) { next_eidx := firstAfter(dis_inst.vstart) } }
       if (usesPerm) { when(dis_aligned_slide && dis_slide_up) { next_eidx := firstAfter(dis_uscalar(eidx.getWidth-1,0)) } }
     }
     increments_as_mask := dis_increments_as_mask
@@ -478,13 +478,13 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   val sourceEg = getEgId(inst.rs2, Mux(blockPack, xiangshan.evu.EvuBlock.packSourceIndex(inst.rs1_data),
     Mux(aligned_slide, slide_source_index, sourceIndex)), vs2_eew, inst.reads_vs2_mask)(log2Ceil(egsTotal) - 1, 0)
   val sequentialVs2 = streamVs2.map { prepared =>
-    val firstAtBase = head && !(aligned_slide && !slide_up)
+    val firstAtBase = head && !inst.vstart.orR && !(aligned_slide && !slide_up)
     val eg = Mux(firstAtBase, inst.rs2 << log2Ceil(egsPerVReg), prepared)
     when(valid && !indexedVs2) { assert(eg === sourceEg, "Sequential VS2 EG lost alignment") }
     eg
   }.getOrElse(sourceEg)
   io.rvs2.req.bits.eg := Mux(indexedVs2, getEgId(inst.rs2, rgather_eidx, vs2_eew, false.B), sequentialVs2)
-  io.rvd.req.bits.eg  := getEgId(inst.rd , eidx     , vs3_eew, false.B)
+  io.rvd.req.bits.eg  := getEgId(inst.rd , eidx     , vs3_eew, inst.writes_mask)
   io.rvm.req.bits.eg  := getEgId(0.U     , eidx     , 0.U    , true.B)
 
   // Each operand may be collected after its own older writers have committed.
@@ -761,10 +761,10 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   io.acc_other_slot := acc_merge_id
   io.acc_merge := acc_merge
 
-  val minmax_stream_mask = Mux(inst.vm, ~(0.U(dLenB.W)), get_vm_mask(io.rvm_data, eidx, vd_eew, dLen))
-  val minmax_input_active = (io.iss.bits.eidx_mask & minmax_stream_mask).orR
-  when(io.iss.fire && renacc && !acc_fold && !acc_merge && fp32_minmax) {
-    minmax_input_seen := minmax_input_seen || minmax_input_active
+  val acc_stream_mask = Mux(inst.vm, ~(0.U(dLenB.W)), get_vm_mask(io.rvm_data, eidx, vd_eew, dLen))
+  val acc_input_active = (io.iss.bits.eidx_mask & acc_stream_mask).orR
+  when(io.iss.fire && renacc && !acc_fold && !acc_merge && parallel_acc) {
+    acc_input_seen := acc_input_seen || acc_input_active
   }
 
   // Form the next intents independently of arbitration. Only the common
@@ -776,7 +776,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
       !(inst.reduction && head) && !rgather_v && !aligned_slide)
   val releaseRead1 = next_is_new_eg(eidx, next_eidx, vs1_eew, inst.reads_vs1_mask) && !(lowPrecision && inst.scalarVrfSource)
   val nextRead1 = retireEg(rvs1_mask, inst.rs1, io.rvs1.req.bits.eg, releaseRead1)
-  val nextReadD = retireEg(rvd_mask, inst.rd, io.rvd.req.bits.eg, next_is_new_eg(eidx, next_eidx, vs3_eew, false.B))
+  val nextReadD = retireEg(rvd_mask, inst.rd, io.rvd.req.bits.eg, next_is_new_eg(eidx, next_eidx, vs3_eew, inst.writes_mask))
   val nextReadM = rvm_mask & ~Mux(next_is_new_eg(eidx, next_eidx, 0.U, true.B),
     UIntToOH(io.rvm.req.bits.eg, egsPerVReg), 0.U)
   when (io.iss.fire && !tail) {
@@ -809,8 +809,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
           acc_stream_slot := acc_stream_slot + 1.U
           when(acc_stream_groups < 4.U) { acc_stream_groups := acc_stream_groups + 1.U }
           when (eidx_tail) {
-            when (parallel_acc && acc_stream_groups =/= 0.U &&
-              (!fp32_minmax || minmax_input_seen || minmax_input_active)) {
+            when (parallel_acc && acc_stream_groups =/= 0.U && (acc_input_seen || acc_input_active)) {
               acc_merge := true.B
               acc_merge_id := 1.U
             } .otherwise {

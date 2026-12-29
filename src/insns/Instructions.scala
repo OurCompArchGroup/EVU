@@ -81,7 +81,7 @@ object MINU      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.minu) 
 object MIN       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.min)     , UsesMinMax.Y, CmpLess.Y) }
 object MAXU      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.maxu)    , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
 object MAX       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.max)     , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
-object MERGE     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.merge)   , AlwaysReadsVM.Y, UsesMerge.Y, SetsWMask.N) }
+object MERGE     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.merge)   , UsesMerge.Y, SetsWMask.N) }
 object SADDU     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.saddu)   , DoSub.N, Averaging.N, CarryIn.N, UsesSat.Y) }
 object SADD      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sadd)    , DoSub.N, Averaging.N, CarryIn.N, UsesSat.Y) }
 object SSUBU     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.ssubu)   , DoSub.Y, Averaging.N, CarryIn.N, UsesSat.Y) }
@@ -101,7 +101,7 @@ object REDMINU   extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmin
 object REDMIN    extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmin)  , Reduction.Y, AccInitPos.Y  , UsesMinMax.Y, CmpLess.Y) }
 object REDMAXU   extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmaxu) , Reduction.Y, AccInitZeros.Y, UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
 object REDMAX    extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmax)  , Reduction.Y, AccInitNeg.Y  , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
-object FMERGE    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmerge)  , AlwaysReadsVM.Y, UsesMerge.Y, SetsWMask.N) }
+object FMERGE    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmerge)  , UsesMerge.Y, SetsWMask.N) }
 
 
 object AND       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.and)     , BWAnd.Y) }
@@ -205,9 +205,12 @@ object MFGE      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.mfge) 
 object FREDMIN   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredmin)  , FPComp.Y, FPCompMin.Y, Reduction.Y, FPAdd.N, FPMul.N, FPSpecRM(0.U(3.W))) }
 object FREDMAX   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredmax)  , FPComp.Y, FPCompMin.N, Reduction.Y, FPAdd.N, FPMul.N, FPSpecRM(1.U(3.W))) }
 
-object FCVT_SGL  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b00???")), FPAdd.N, FPMul.N) }
-object FCVT_WID  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b01???")), Wide2VD.Y, FPAdd.N, FPMul.N) }
-object FCVT_NRW  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b10???")), Wide2VD.N, Wide2VS2.Y, FPAdd.N, FPMul.N) }
+// FCVT and BF16 share funct6. An exact selector gives each operation one owner.
+case class FloatConvert(selector: Int, sew: Int, widen: Boolean = false, narrow: Boolean = false)
+    extends VectorInstruction {
+  val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(selector.U(5.W)), SEW(sew.U),
+    if (widen) Wide2VD.Y else Wide2VD.N, if (narrow) Wide2VS2.Y else Wide2VS2.N)
+}
 
 object SLIDEUP     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slideup)    , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
 object SLIDEDOWN   extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slidedown)  , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }

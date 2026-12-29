@@ -16,7 +16,7 @@ class SpecialSequencerIO(implicit p: Parameters) extends SequencerIO(new Special
   val acc_slot = Input(UInt(2.W))
   val acc_other_slot = Input(UInt(2.W))
   val acc_merge = Input(Bool())
-  val acc_init = Output(UInt(dLen.W))
+  val acc_empty = Input(Bool())
   val acc_init_resp = Input(UInt(dLen.W))
   val rvs2_data = Output(UInt(dLen.W))
   val acc_fu_resp = Input(Valid(new VectorWrite(dLen)))
@@ -48,7 +48,6 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int)(implicit
   val acc_e0 = Reg(Bool())
   val acc_busy = RegInit(VecInit.fill(4)(false.B))
   val acc_regs = Reg(Vec(4, Vec(dLenB, UInt(8.W))))
-  val acc_init_sel = Reg(Vec(6, Bool()))
 
   val slide = inst.funct3 =/= OPIVV
   val slide_up = !inst.funct6(0)
@@ -71,7 +70,7 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int)(implicit
   when (io.dis.fire) {
     rvs2Captured := false.B
     val dis_inst = io.dis.bits
-    val dis_ctrl = new VectorDecoder(dis_inst, exu_insns, Seq(Reduction, AccInitZeros, AccInitOnes, AccInitPos, AccInitNeg, Slide))
+    val dis_ctrl = new VectorDecoder(dis_inst, exu_insns, Seq(Reduction, AccInitOnes, AccInitPos, AccInitNeg, Slide))
     val offset = get_max_offset(dis_inst.rs1_data, dis_inst.vconfig.vtype.vsew)
     val slide = dis_ctrl.bool(Slide)
     val slide_up = !dis_inst.funct6(0)
@@ -91,32 +90,26 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int)(implicit
     rvs2_mask := initialMask(rs2, dis_inst.emul, dis_inst.renv2 && !dis_ctrl.bool(Reduction))
 
     val dis_vd_eew = (dis_inst.vconfig.vtype.vsew + dis_inst.wide_vd)(1, 0)
-    val acc_init_fp_pos = dis_inst.opff6 === OPFFunct6.fredmin
-    val acc_init_fp_neg = dis_inst.opff6 === OPFFunct6.fredmax
+    // Inactive lanes must not turn an all-NaN min/max into infinity, or
+    // change the sign of a zero sum. Only RDN uses +0 as its identity.
+    val half = dis_vd_eew === 1.U
+    val quietNaN = Mux(half, Fill(dLen / 16, "h7e00".U(16.W)), Fill(dLen / 32, "h7fc00000".U(32.W)))
+    val negativeZero = Mux(half, Fill(dLen / 16, "h8000".U(16.W)), Fill(dLen / 32, "h80000000".U(32.W)))
 
     acc := dis_ctrl.bool(Reduction)
     acc_e0 := true.B
     val dis_acc_init = Mux1H(Seq(
-      (dis_ctrl.bool(AccInitZeros) ,   0.U(dLen.W)),
       (dis_ctrl.bool(AccInitOnes)  , ~(0.U(dLen.W))),
       (dis_ctrl.bool(AccInitPos)   , VecInit.tabulate(3)({sew => Fill(dLenB >> sew, maxPosUInt(sew))})(dis_vd_eew)),
       (dis_ctrl.bool(AccInitNeg)   , VecInit.tabulate(3)({sew => Fill(dLenB >> sew, minNegUInt(sew))})(dis_vd_eew)),
-      (acc_init_fp_pos, VecInit.tabulate(3)({sew => Fill(dLenB >> sew, maxPosFPUInt(sew))})(dis_vd_eew)),
-      (acc_init_fp_neg, VecInit.tabulate(3)({sew => Fill(dLenB >> sew, minNegFPUInt(sew))})(dis_vd_eew))
+      dis_inst.opff6.isOneOf(OPFFunct6.fredmin, OPFFunct6.fredmax) -> quietNaN,
+      (dis_inst.opff6 === OPFFunct6.fredusum && dis_inst.rm =/= 2.U) -> negativeZero
     )).asTypeOf(Vec(dLenB, UInt(8.W)))
     for (i <- 0 until 4) {
       acc_busy(i) := false.B
-      acc_regs(i) := Mux(dis_inst.isOpf && dis_vd_eew === 2.U &&
-        (acc_init_fp_pos || acc_init_fp_neg), Fill(dLen / 32, "h7fc00000".U(32.W)),
-        dis_acc_init.asUInt).asTypeOf(acc_regs(i))
+      acc_regs(i) := dis_acc_init
     }
 
-    acc_init_sel(0) := dis_ctrl.bool(AccInitZeros)
-    acc_init_sel(1) := dis_ctrl.bool(AccInitOnes)
-    acc_init_sel(2) := dis_ctrl.bool(AccInitPos)
-    acc_init_sel(3) := dis_ctrl.bool(AccInitNeg)
-    acc_init_sel(4) := acc_init_fp_pos
-    acc_init_sel(5) := acc_init_fp_neg
   } .elsewhen (io.iss.fire) {
     rvs2Captured := false.B
     valid := !tail
@@ -154,15 +147,6 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int)(implicit
   io.iss.bits.tail      := tail
   io.iss.bits.slide     := slide
 
-  io.acc_init := Mux1H(acc_init_sel, Seq(
-    0.U(dLen.W),
-    ~(0.U(dLen.W)),
-    VecInit.tabulate(3)({sew => Fill(dLenB >> sew, maxPosUInt(sew))})(vd_eew),
-    VecInit.tabulate(3)({sew => Fill(dLenB >> sew, minNegUInt(sew))})(vd_eew),
-    VecInit.tabulate(3)({sew => Fill(dLenB >> sew, maxPosFPUInt(sew))})(vd_eew),
-    VecInit.tabulate(3)({sew => Fill(dLenB >> sew, minNegFPUInt(sew))})(vd_eew)
-  ))
-
   when (io.rvs2.fire && acc) {
     val v0_mask = eewByteMask(vd_eew)
     val init_resp = io.acc_init_resp.asTypeOf(Vec(dLenB, UInt(8.W)))
@@ -179,8 +163,11 @@ class SpecialSequencer(exu_insns: Seq[VectorInstruction], context: Int)(implicit
   io.acc_return := acc_resp_hit || (io.acc_merge && acc_other_resp_hit)
   // Commit the masked return before reusing this slot. Other slots can
   // still issue in parallel. A merge needs both registered values.
+  // An all-masked reduction skips every merge. Its last copy still has to
+  // drain the other slots before releasing the VAT owner to a new command.
   io.acc_data.valid := valid && acc && !acc_e0 && !acc_busy(io.acc_slot) &&
-    (!io.acc_merge || !acc_busy(io.acc_other_slot))
+    (!io.acc_merge || !acc_busy(io.acc_other_slot)) && (!io.acc_empty || !acc_busy.asUInt.orR)
+  when(io.acc_done) { assert(!acc_busy.asUInt.orR, "Reduction released with pending returns") }
   io.acc_data.bits := acc_regs(io.acc_slot).asUInt
   io.acc_other_data := acc_regs(io.acc_other_slot).asUInt
 

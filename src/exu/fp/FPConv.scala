@@ -12,10 +12,9 @@ import hardfloat._
 
 case object FPConvFactory extends FunctionalUnitFactory {
   def insns = Seq(
-    FCVT_SGL.restrictSEW(1, 2),
-    FCVT_NRW.restrictSEW(0, 1),
-    FCVT_WID.restrictSEW(0, 1)
-  ).flatten.map(_.pipelined(3))
+    FloatConvert(1, 2), FloatConvert(3, 2),
+    FloatConvert(20, 1, narrow = true), FloatConvert(12, 1, widen = true)
+  ).map(_.pipelined(3))
   def generate(implicit p: Parameters) = new FPConvPipe()(p)
 }
 

@@ -17,7 +17,8 @@ case object FPCmpFactory extends FunctionalUnitFactory {
     MFLT.VV, MFLT.VF, MFLE.VV, MFLE.VF,
     MFGT.VF, MFGE.VF,
     FREDMIN.VV, FREDMAX.VV
-  ).map(_.restrictSEW(1, 2)).flatten.map(_.pipelined(2)) :+
+  ).map(i => if (i.props.contains(WritesAsMask.Y)) i.append(ReadsVD.Y) else i)
+    .flatMap(_.restrictSEW(1, 2)).map(_.pipelined(2)) :+
     xiangshan.evu.EvuBlock.instruction(false).pipelined(VectorFastPaths.minMaxLatency(512))
   def generate(implicit p: Parameters) = new FPCompPipe()(p)
 }
@@ -53,7 +54,6 @@ class FPCompPipe(implicit p: Parameters)
     def isNaN(x: UInt): Bool = x(sign - 1, frac).andR && x(frac - 1, 0).orR
     val left = rvs2_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W)))
     val right = rvs1_data.asTypeOf(Vec(num_chunks, UInt(fType.ieeeWidth.W)))
-    val reduce32 = (eew == 2).B && io.pipe(0).bits.acc
     val lanes = left.zip(right).zipWithIndex.map { case ((a, b), lane) =>
       // IEEE magnitudes are monotone even for subnormals. No normalization
       // or recoding is needed; negative operands reverse the order.
@@ -66,17 +66,18 @@ class FPCompPipe(implicit p: Parameters)
       val equal = (a === b) || bothZero
       val magnitudeLess = ma < mb
       val less = Mux(a(sign) =/= b(sign), a(sign), a(sign) ^ magnitudeLess)
-      // Ordinary ties select VS1. Reduction orders -0 before +0.
-      val takeA = (less === ctrl.bool(FPCompMin)) && (!bothZero || reduce32)
+      // Numeric min/max order -0 before +0, equality compares them as equal.
+      val takeA = less === ctrl.bool(FPCompMin)
       val minmax = Mux1H(Seq(
         (!aNaN && (bNaN || takeA)) -> a,
         (!bNaN && (aNaN || !takeA)) -> b,
         (aNaN && bNaN) -> fType.ieeeQNaN))
       val comparison = Mux(ctrl.bool(FPMNE), unordered || !equal,
         !unordered && Mux(equal, ctrl.bool(FPMEQ), Mux(less, ctrl.bool(FPMLT), ctrl.bool(FPMGT))))
-      // Match the signaling comparator; FP32 reduction raises NV only for sNaN.
+      // Only ordered comparisons raise NV on a quiet NaN.
       val signaling = (aNaN && !a(frac - 1)) || (bNaN && !b(frac - 1))
-      val invalid = io.pipe(0).bits.wmask(lane << eew) && Mux(reduce32, signaling, unordered)
+      val ordered = ctrl.bool(WritesAsMask) && (ctrl.bool(FPMLT) || ctrl.bool(FPMGT))
+      val invalid = io.pipe(0).bits.wmask(lane << eew) && Mux(ordered, unordered, signaling)
       (minmax, comparison, invalid)
     }
     minmax_results(eew - 1) := VecInit(lanes.map(_._1)).asUInt
@@ -107,14 +108,6 @@ class FPCompPipe(implicit p: Parameters)
     out := sgnj.asUInt
   }
 
-  // Mask writing
-  val mask_write_offset = VecInit.tabulate(3)({ eew =>
-    Cat(io.pipe(1).bits.eidx(log2Ceil(dLen)-1, dLenOffBits-eew), 0.U((dLenOffBits-eew).W))
-  })(io.pipe(1).bits.rvs1_eew)
-  val mask_write_mask = (VecInit.tabulate(3)({ eew =>
-    VecInit(io.pipe(1).bits.wmask.asBools.grouped(1 << eew).map(_.head).toSeq).asUInt
-  })(io.pipe(1).bits.rvs1_eew) << mask_write_offset)(dLen-1,0)
-
   val s1_writes_as_mask = RegEnable(ctrl.bool(WritesAsMask), io.pipe(0).valid)
   val s1_exceptions = RegEnable(exceptions, io.pipe(0).valid)
   val s1_sign_injection = RegEnable(ctrl.bool(FPSgnj), io.pipe(0).valid)
@@ -123,15 +116,17 @@ class FPCompPipe(implicit p: Parameters)
   io.write.valid := io.pipe(1).valid && !io.pipe(1).bits.acc_tree && !io.pipe(1).bits.acc_direct &&
     !xiangshan.evu.EvuBlock.amax(io.pipe(1).bits.funct3, io.pipe(1).bits.funct6)
   io.write.bits.eg := io.pipe(1).bits.wvd_eg
-  io.write.bits.mask := Mux(s1_writes_as_mask, mask_write_mask, FillInterleaved(8, io.pipe(1).bits.wmask))
-  io.write.bits.data := RegEnable(out, io.pipe(0).valid)
+  val result = RegEnable(out, io.pipe(0).valid)
+  io.write.bits.mask := FillInterleaved(8, io.pipe(1).bits.wmask)
+  io.write.bits.data := result
+  when(s1_writes_as_mask) { MaskResult.write(io.write.bits, io.pipe(1).bits, result) }
 
   io.set_fflags.valid := io.write.valid
   io.set_fflags.bits := Mux(s1_sign_injection, 0.U,
     Mux(io.pipe(1).bits.rvd_eew === 2.U, s1_exceptions(1), s1_exceptions(0)))
   when(io.pipe(1).valid && io.pipe(1).bits.acc_empty && !io.pipe(1).bits.acc_tree) {
+    // The fold already carries a one-element mask at the actual EEW.
     io.write.bits.data := io.pipe(1).bits.rvs2_data(31, 0)
-    io.write.bits.mask := 0xffffffffL.U(dLen.W)
     io.set_fflags.bits := 0.U
   }
 

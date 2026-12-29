@@ -15,6 +15,7 @@ import xiangshan.evu.insns._
 class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   val io = IO(new Bundle {
     val dis = Flipped(Decoupled(new VectorIssueInst))
+    val retiredRead = Flipped(new VectorReadIO)
 
     val vmu = Flipped(new VectorMemDatapathIO)
 
@@ -93,7 +94,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
         reductionOnly = reductionOnly,
         readCommittedRows = committedRowClients.contains(s.name) && !reductionOnly,
         restrictedInteger = s.name == "int" && c > 0,
-        unusedOperands = if (lowpPath) unused + 3 else unused))
+        unusedOperands = if (s.name == LowpPath.Convert) unused + 3 else unused))
         .suggestName(s"vxs${s.name}_$c")
     }
   }
@@ -145,7 +146,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   // second dequeue moves the old head. Credits and owner allocation stay live.
   private val dispatchFields = Seq(Reduction, Wide2VD, Wide2VS2, WritesAsMask,
     ReadsVS1AsMask, ReadsVS2AsMask, ReadsVS1, ReadsVS2, ReadsVD,
-    VMBitReadsVM, AlwaysReadsVM, WritesScalar, ScalarToVD0)
+    VMBitReadsVM, AlwaysReadsVM, WritesScalar, ScalarToVD0, UsesMerge)
   class DispatchEntry extends Bundle {
     val inst = new VectorIssueInst
     val ctrl = new VectorDecodedControl(all_supported_insns, dispatchFields)
@@ -281,7 +282,9 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     vxissq.io.enq.bits.reads_vs1_mask := dis_ctrl.bool(ReadsVS1AsMask)
     vxissq.io.enq.bits.reads_vs2_mask := dis_ctrl.bool(ReadsVS2AsMask)
     vxissq.io.enq.bits.renv1 := (dis_ctrl.bool(ReadsVS1) && !dis_ctrl.bool(Reduction)) || dispatchDirectMinMax
-    vxissq.io.enq.bits.renv2 := dis_ctrl.bool(ReadsVS2) || dispatch.slideRead
+    // vmv.v.* and vfmv.v.f encode zero in vs2. Only a masked merge reads it.
+    val move = dispatchInst.vm && dis_ctrl.bool(UsesMerge)
+    vxissq.io.enq.bits.renv2 := (dis_ctrl.bool(ReadsVS2) && !move) || dispatch.slideRead
     vxissq.io.enq.bits.renvd := dis_ctrl.bool(ReadsVD)
     vxissq.io.enq.bits.renvm := (!dispatchInst.vm && dis_ctrl.bool(VMBitReadsVM)) || dis_ctrl.bool(AlwaysReadsVM)
     vxissq.io.enq.bits.wvd := !dis_ctrl.bool(WritesScalar)
@@ -553,6 +556,16 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   vrf.io.vss.rvd.req.valid := vss.io.rvd.valid && !forwarded(storeForwardIndex).valid
   vss.io.rvd.ready := vrf.io.vss.rvd.req.ready || forwarded(storeForwardIndex).valid
   vrf.io.vss.e0Read := vss.io.e0Read
+  // Only at a drained boundary. Reuse the store collector and its existing
+  // SRAM read port, including the normal VRF reset interlock.
+  io.retiredRead.req.ready := vrf.io.vss.rvd.req.ready
+  io.retiredRead.resp := vrf.io.vss.rvd.resp
+  when(io.retiredRead.req.valid) {
+    assert(!io.busy && !vss.io.rvd.valid)
+    vrf.io.vss.rvd.req.valid := true.B
+    vrf.io.vss.rvd.req.bits := io.retiredRead.req.bits
+    vss.io.rvd.ready := false.B
+  }
   // A forwarding hit forces ready; do not feed collector ready back into its invalidation.
   vrf.io.vss.bypass := vss.io.rvd.valid && forwarded(storeForwardIndex).valid
   vss.io.rvd_resp := Mux(forwarded(storeForwardIndex).valid,
@@ -667,7 +680,6 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
       val owners = reductionSeqs.map(s => s.io.busy && s.io.vat === vxs.io.vat)
       val acc_data = Mux1H(owners, reductionSeqs.map(_.io.acc_data.bits))
       val acc_other_data = Mux1H(owners, reductionSeqs.map(_.io.acc_other_data))
-      val acc_init = Mux1H(owners, reductionSeqs.map(_.io.acc_init))
       when (vxs_iss.acc_merge) {
         vxu_iss.wmask := ~(0.U(dLenB.W))
         vxu_iss.rvs1_elem := acc_data
@@ -686,8 +698,8 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
           ((BigInt(1) << (dLenB >> (i + 1))) - 1).U(dLenB.W))(acc_fold_id)
         vxu_iss.wmask := Mux(vxs_iss.acc_copy || vxs_iss.acc_tree || vxs_iss.acc_empty,
           eewByteMask(vxs_iss.vd_eew), foldMask)
-        vxu_iss.rvs1_elem := Mux(vxs_iss.acc_copy, acc_init, folded)
-        vxu_iss.rvs1_data := Mux(vxs_iss.acc_copy, acc_init, folded)
+        vxu_iss.rvs1_elem := folded
+        vxu_iss.rvs1_data := folded
         vxu_iss.rvs1_eew := vxs_iss.vd_eew
         vxu_iss.rvs2_elem := acc_data
         vxu_iss.rvs2_data := acc_data
@@ -1093,6 +1105,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     seq.io.acc_slot := 0.U
     seq.io.acc_other_slot := 0.U
     seq.io.acc_merge := false.B
+    seq.io.acc_empty := false.B
     seq.io.acc_done := false.B
   }
   for (vxs <- flat_vxs) {
@@ -1105,6 +1118,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
           seq.io.acc_slot := vxs.io.acc_slot
           seq.io.acc_other_slot := vxs.io.acc_other_slot
           seq.io.acc_merge := vxs.io.acc_merge
+          seq.io.acc_empty := vxs.io.iss.bits.acc_empty
           vxs.io.acc_valid := seq.io.acc_data.valid
           vxs.io.acc_return := seq.io.acc_return
           when (vxs.io.iss.fire && vxs.io.iss.bits.tail && vxs.io.iss.bits.acc) {

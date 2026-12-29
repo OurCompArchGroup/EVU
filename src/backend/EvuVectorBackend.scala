@@ -69,6 +69,8 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
     Module(new EvuVectorSubsystem()(saturnP))
   }
   saturn.io.commandHead := io.commandHead
+  saturn.io.retiredRead.req.valid := false.B
+  saturn.io.retiredRead.req.bits := 0.U.asTypeOf(saturn.io.retiredRead.req.bits)
   saturn.io.commandTail := io.commandTail
   saturn.io.reportHead.foreach(_ := io.reportHead.get)
   io.scheduleRelease := saturn.io.scheduleRelease

@@ -1,9 +1,10 @@
 # XSAI owns the Mill dependency graph. Run these targets from XSAI/EVU.
-.PHONY: help host compile test rtl soc-rtl
+.PHONY: help host compile test rtl rvv-rtl soc-rtl
 
 help:
 	@echo 'compile  Compile EVU with its XSAI host'
 	@echo 'test     Run the EVU module suites (e.g. make test SUITE=evu.EvuCommandTableSpec)'
+	@echo 'rvv-rtl  Export the small-core EvuRvvTop to XSAI/build/evu-rvv/rtl'
 	@echo 'rtl      Export packed EvuAreaTop to XSAI/build/evu-area/rtl'
 	@echo 'soc-rtl  Export packed XSTop to XSAI/build/evu-soc/rtl'
 
@@ -21,6 +22,10 @@ test: host
 rtl: host
 	cd .. && mill -i xiangshan.runMain xiangshan.evu.area.EvuAreaMain --packed \
 	  --target-dir '$(abspath ../build/evu-area/rtl)'
+
+rvv-rtl: host
+	cd .. && mill -i xiangshan.runMain xiangshan.evu.area.EvuRvvMain \
+	  --target-dir '$(abspath ../build/evu-rvv/rtl)'
 
 # Force regeneration even when a previous configuration has a newer timestamp.
 soc-rtl: host

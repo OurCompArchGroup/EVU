@@ -1,0 +1,77 @@
+package xiangshan.evu.frontend
+
+import chisel3._
+import chisel3.util._
+import freechips.rocketchip.util._
+import xiangshan.evu.common.{VectorConsts, VectorIssueInst}
+
+/** Public OP-V forms. Never accept an instruction just because the internal
+  * FU decoder recognizes its bits: several of its tags are private operations.
+  */
+private[frontend] object RvvDecode {
+  import VectorConsts._
+  def apply(u: VectorIssueInst, half: Bool, frm: UInt): Bool = {
+    val f = u.funct6
+    val a = u.rs1
+    val b = u.rs2
+    val d = u.rd
+    val t = u.vconfig.vtype
+    val sew = u.sew
+    val vv = u.funct3 === OPIVV
+    val vx = u.funct3 === OPIVX
+    val vi = u.funct3 === OPIVI
+    val mv = u.funct3 === OPMVV
+    val mx = u.funct3 === OPMVX
+    val fv = u.funct3 === OPFVV
+    val vf = u.funct3 === OPFVF
+    def ops(codes: Int*): Bool = f.isOneOf(codes.map(_.U))
+    val logic = (vv || vi || vx) && ops(0, 9, 10, 11, 32, 33)
+    val arithmetic = (vv || vx) && ops(2, 4, 5, 6, 7, 34, 35) || (vx || vi) && f === 3.U
+    val shift = (vv || vx || vi) && ops(37, 40, 41)
+    val product = (mv || mx) && ops(37, 45)
+    val maskLogic = mv && u.vm && f(5,3) === 3.U
+    val compare = (vv || vx || vi) && (ops(24,25,28,29) || !vi && ops(26,27) || !vv && ops(30,31)) ||
+      (fv || vf) && ops(24,25,27,28) || vf && ops(29,31)
+    val move = ((vv || vi || vx || vf) && f === 23.U) && (!u.vm || b === 0.U)
+    val reduce = (mv && f < 8.U) || (fv && ops(1, 3, 5, 7))
+    val slide = (vi || vx) && ops(14, 15)
+    val gather = (vv || vi || vx) && f === 12.U
+    val widen = ((mv || mx) && ops(48, 49, 50, 51, 59) ||
+      fv && f === 18.U && a.isOneOf(12.U,13.U)) && sew < 2.U
+    val narrow = (vi && ops(44, 47) || fv && f === 18.U && a.isOneOf(20.U,29.U)) && sew < 2.U
+    val extend = mv && f === 18.U && a.isOneOf(6.U, 7.U) && sew =/= 0.U
+    val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
+      f === 18.U && sew === 2.U && a.isOneOf(1.U, 3.U))
+    val fp = (fv || vf) && ops(0, 2, 4, 6, 8, 9, 10, 32, 36, 44) || vf && f === 33.U
+    val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && half)))
+    val selected = logic || arithmetic || shift || product || compare || move || reduce || slide || gather ||
+      widen || narrow || extend || funary || fp || maskLogic
+
+    // A fractional group occupies one name. Reductions read the scalar seed
+    // and write vd[0] independently of the LMUL of vs2.
+    val mag = Mux(t.vlmul_sign, 0.U, t.vlmul_mag)
+    def groupMask(m: UInt): UInt = VecInit(0.U(5.W), 1.U, 3.U, 7.U)(m)
+    val mask = groupMask(mag)
+    val wide = Mux(t.vlmul_sign, 0.U, groupMask(mag + 1.U))
+    val small = groupMask(Mux(mag === 0.U, 0.U, mag - 1.U))
+    val usesA = (vv || mv || fv) && !reduce && !extend && !(fv && ops(18, 19))
+    val aligned = maskLogic || (!(d & Mux(reduce || compare, 0.U, Mux(widen, wide, mask))).orR &&
+      !(b & Mux(narrow, wide, Mux(extend, small, mask))).orR && (!usesA || !(a & mask).orR))
+    def overlap(src: UInt, m: UInt) = ((src ^ d) & ~m) === 0.U
+    // A narrower destination may alias only the low end of a source group.
+    // This applies to a one-register mask result too, even at VL=0.
+    def lowDest(src: UInt, m: UInt) = !overlap(src, m) || d === src
+    // All enabled widening forms double EEW. Given both alignments, the
+    // high half is the only overlapping whole source with a different base.
+    def highSource(src: UInt, m: UInt, whole: Bool) = !overlap(src, m) || (whole && src =/= d)
+    val legalGroups = (!(widen || narrow) || mag =/= 3.U) &&
+      (!compare || (lowDest(b, mask) && (!usesA || lowDest(a, mask)))) &&
+      (!widen || (highSource(b, wide, !t.vlmul_sign) && (!usesA || highSource(a, wide, !t.vlmul_sign)))) &&
+      (!narrow || lowDest(b, wide)) && (!extend || highSource(b, mask, mag.orR)) &&
+      (!gather || (!overlap(b, mask) && !(vv && overlap(a, mask)))) &&
+      (!(slide && !f(0)) || !overlap(b, mask)) && (u.vm || d =/= 0.U || reduce || compare)
+    val restartable = logic || arithmetic || shift || product || fp && !ops(32, 33) || move
+    u.opcode === opcVector && selected && legalFp && aligned && legalGroups &&
+      (u.vstart === 0.U || restartable)
+  }
+}
