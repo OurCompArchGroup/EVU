@@ -65,6 +65,9 @@ private[frontend] object RvvDecode {
     // All enabled widening forms double EEW. Given both alignments, the
     // high half is the only overlapping whole source with a different base.
     def highSource(src: UInt, m: UInt, whole: Bool) = !overlap(src, m) || (whole && src =/= d)
+    // A predicate already reads v0 at EEW=1. A reduction seed is a real
+    // vector source even though it is not subject to group alignment.
+    val maskOK = u.vm || (b.orR && (!(usesA || reduce) || a.orR) && (d.orR || reduce || compare))
     val legalGroups = (!(widen || narrow) || mag =/= 3.U) &&
       (!compare || (lowDest(b, mask) && (!usesA || lowDest(a, mask)))) &&
       (!widen || (highSource(b, wide, !t.vlmul_sign) && (!usesA || highSource(a, wide, !t.vlmul_sign)))) &&
@@ -72,7 +75,7 @@ private[frontend] object RvvDecode {
       (!narrow || (lowDest(b, wide) && (!vv || ((a ^ b) & ~wide).orR))) &&
       (!extend || highSource(b, mask, mag.orR)) &&
       (!gather || (!overlap(b, mask) && !(vv && overlap(a, mask)))) &&
-      (!(slide && !f(0)) || !overlap(b, mask)) && (u.vm || d =/= 0.U || reduce || compare)
+      (!(slide && !f(0)) || !overlap(b, mask)) && maskOK
     val restartable = logic || arithmetic || shift || product || fp && !ops(32, 33) || move
     u.opcode === opcVector && selected && legalFp && aligned && legalGroups &&
       (u.vstart === 0.U || restartable)

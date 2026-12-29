@@ -38,8 +38,8 @@
 
 .macro _evu_lane sub:req, d:req, a:req, b:req, masked:req, sources=0
   _evu_check \masked, 2
-  .if (\masked) && ((\d) == 0)
-    .error "masked arithmetic cannot write v0"
+  .if (\masked) && (((\d) == 0) || ((\a) == 0) || (((\sub) != 3) && ((\b) == 0)))
+    .error "masked arithmetic reserves v0 for the predicate"
   .endif
   _evu_word (0x13-(\masked)), \sub, \d, \a, \b, \sources
 .endm

@@ -117,7 +117,10 @@ object VectorExtension {
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
     // Same-width lanes can read their own destination. A broadcast captures
     // one word, even when that word is inside a multi-register destination.
-    val overlapOK = (!masked || in.rd =/= 0.U) && (exp || bf16 || line || broadcast || noOverlap)
+    // Match the standard predicate rule. EXP2 uses zero as a selector,
+    // not as the name of a register containing data.
+    val maskOK = !masked || (in.rd.orR && in.rs2.orR && (exp || arg.orR))
+    val overlapOK = maskOK && (exp || bf16 || line || broadcast || noOverlap)
     val valid = tags.map(_._1).reduce(_ || _) || blockOp
     val align = VecInit(0.U(3.W), 1.U, 3.U, 7.U)(in.emul)
     val aligned = !((in.rd | in.rs2 | Mux(bf16, arg, 0.U)) & align).orR

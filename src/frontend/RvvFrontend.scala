@@ -200,10 +200,13 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   val disjoint = ((u.rs2 ^ d) & ~(indexMask | dataMask)).orR
   val inPlace = Mux(eew >= u.sew, d === u.rs2,
     emul >= 0.S && (u.rs2 | indexMask) === (d | dataMask))
-  val indexOK = !(u.rs2 & indexMask).orR && (u.store || disjoint || inPlace)
+  // Stores read both groups. Unlike an indexed load, overlapping sources
+  // are legal only at the same EEW. Neither source may double as a mask.
+  val indexOK = !(u.rs2 & indexMask).orR && (u.vm || u.rs2.orR) &&
+    (disjoint || Mux(u.store, eew === u.sew, inPlace))
   val memOK = !w(31,28).orR && (u.orig_mop =/= mopUnit || !u.umop.orR) &&
     f3.isOneOf(0.U, 5.U, 6.U) && emul >= (-2).S && emul <= 3.S &&
-    !(d & dataMask).orR && (!indexed || indexOK) && (u.store || u.vm || d.orR)
+    !(d & dataMask).orR && (!indexed || indexOK) && (u.vm || d.orR)
   when(u.vmu) {
     io.issue.emul := dataGroup
     io.issue.rs2_data := x2
