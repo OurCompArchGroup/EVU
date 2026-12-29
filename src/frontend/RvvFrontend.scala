@@ -90,6 +90,7 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
     val execute = Output(Bool())
     val extract = Output(Bool())
     val walk = Output(Bool())
+    val coalesce = Output(Bool())
     val result = Output(new RvvResponse)
   })
   val r = io.in
@@ -241,6 +242,8 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   // Ambiguous bounds fall back to element checks. Inactive lanes never
   // fault, and a valid prefix may commit before a fault on the next page.
   io.walk := legal && u.vmu && active && (!u.vm || u.orig_mop =/= mopUnit || misaligned || outside)
+  // Only meaningful when starting a walk. Never speculate across a grant.
+  io.coalesce := !u.vm && u.orig_mop === mopUnit && !misaligned && !outside
   val skipSlide = u.opcode === opcVector && f3.isOneOf(OPIVX, OPIVI) && u.funct6 === 14.U &&
     Mux(f3 === OPIVI, a, x1) >= vl
   when(u.opcode === opcVector && f3 === OPIVI && u.funct6.isOneOf(14.U,15.U)) {

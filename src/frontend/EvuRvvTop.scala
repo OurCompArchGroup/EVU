@@ -58,6 +58,8 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   io.request.ready := allowed && (!run || engine.io.issue.ready)
   walk.io.start.valid := io.request.fire && front.io.walk
   walk.io.start.bits := front.io.issue
+  walk.io.coalesce := front.io.coalesce
+  engine.io.walkBytes := walk.io.byteEnable
   walk.io.lo := io.request.bits.lo
   walk.io.hi := io.request.bits.hi
   engine.io.issue.valid := io.request.valid && allowed && run || walk.io.issue.valid
@@ -68,6 +70,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   engine.io.commandTail := tail
   engine.io.reportHead.foreach { h => h.valid := pending; h.bits := head }
   when(engine.io.issue.fire) {
+    when(walk.io.busy) { assert(!pending && local) }
     when(!walk.io.busy) { pcs.write(tail, io.request.bits.pc) }
     tail := tail + 1.U
   }

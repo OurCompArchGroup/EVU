@@ -16,6 +16,9 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val io = IO(new Bundle {
     val dis = Flipped(Decoupled(new VectorIssueInst))
     val retiredRead = Flipped(new VectorReadIO)
+    // All ones unless the retired-state walker exclusively owns a single
+    // load/store beat. No predicate payload in the VDQ or memory IQs.
+    val walkBytes = Input(UInt(dLenB.W))
 
     val vmu = Flipped(new VectorMemDatapathIO)
 
@@ -1059,7 +1062,7 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   load_write.valid := vls.io.iss.valid && io.vmu.lresp.valid
   load_write.bits.eg   := vls.io.iss.bits.wvd_eg
   load_write.bits.data := Fill(dLen / mLen, io.vmu.lresp.bits.data)
-  load_write.bits.mask := FillInterleaved(8, vls.io.iss.bits.eidx_wmask)
+  load_write.bits.mask := FillInterleaved(8, vls.io.iss.bits.eidx_wmask & io.walkBytes)
   when (io.vmu.lresp.fire) {
     assert(io.vmu.lresp.bits.debug_id === vls.io.iss.bits.debug_id)
   }
@@ -1077,7 +1080,11 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
     vss.io.rvd_data
   }
   io.vmu.sdata.bits.stdata    := iss_stdata
-  io.vmu.sdata.bits.stmask := vss.io.iss.bits.eidx_mask
+  io.vmu.sdata.bits.stmask := vss.io.iss.bits.eidx_mask & io.walkBytes
+  when(!io.walkBytes.andR) {
+    when(vls.io.iss.fire) { assert(vls.io.iss.bits.tail && load_write.bits.mask.orR) }
+    when(vss.io.iss.fire) { assert(vss.io.iss.bits.tail && io.vmu.sdata.bits.stmask.orR) }
+  }
   io.vmu.sdata.bits.debug_id := vss.io.iss.bits.debug_id
 
   // ==================================

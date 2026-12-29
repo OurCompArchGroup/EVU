@@ -70,6 +70,7 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
   }
   saturn.io.commandHead := io.commandHead
   saturn.io.retiredRead.req.valid := false.B
+  saturn.io.walkBytes := ~0.U(saturn.io.walkBytes.getWidth.W)
   saturn.io.retiredRead.req.bits := 0.U.asTypeOf(saturn.io.retiredRead.req.bits)
   saturn.io.commandTail := io.commandTail
   saturn.io.reportHead.foreach(_ := io.reportHead.get)
