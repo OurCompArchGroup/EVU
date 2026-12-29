@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R5, experimental)
+## Small-core RVV port (R6, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -11,16 +11,33 @@ in an XSAI checkout. The matching project NEMU profile is `CONFIG_EVU_RVV`.
 
 Submit only irrevocable instructions. Read `operands` to supply scalar operands,
 including raw FLEN=32 bits. Retire responses in order and accrue `flags` on the
-core. A younger command may write the VRF before an older one completes. Stop
-issuing and drain responses until `!busy` before interrupts, debug, state saves
-or an external memory observer that needs the results. The core grants normal
+core. A younger command may write the VRF before an older one completes.
+Assert `drain` before interrupts, debug, state saves or an external observer
+that needs the results. It blocks new requests immediately. Keep serving memory
+and accepting responses until `!busy`. This drains accepted work; it does not
+cancel instructions or signal completion of SRAM initialization. Save `vstart`
+and clear it before whole-register stores; restore it last. The core grants normal
 physical memory with safe full-line reads and no late errors. [Memory walk](src/frontend/RvvMemoryWalk.scala)
-checks active elements and reports a restart index. No MMIO, page translation,
+groups aligned masked unit strides by VRF row and memory line when the entire
+range is granted. Otherwise it checks active elements in order and reports a
+restart index on the first fault. No MMIO, page translation,
 segment transfers or direct CUTE TR/ACC access are provided by this port.
 
+[Standard FP conversions](src/exu/fp/FPConv.scala) share one I32/U32 ↔ FP32
+datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
+override rounding on that operation only. The core supplies a legal `frm`.
+
 [CUSTOM-0](src/insns/VectorExtension.scala) uses vector operands D, S2 and S1.
-F7 is hexadecimal. All forms use fixed RNE where rounding applies and require
-e32/m1, except EXP2 which also accepts e16/m1. A legal VL=0 writes no data.
+F7 is hexadecimal. Rounding is fixed RNE where applicable. Unless listed below,
+use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
+
+- EXP2 uses FP16 (e16, mf2–m8, `half=1`) or FP32 (e32, m1–m8). BF16 add/mul
+  use e16, mf2–m8 independently of `half`. Both allow in-place operation and
+  restart. Packed BF16 also accepts e32/m1 with `vstart=0`.
+- FP32 broadcast uses e32, m1–m8. Align D and S2 to LMUL. S1 can be any single
+  vector register, even inside D. Its first word is captured once. A restart
+  could read an overwritten word, so `vstart` must be zero.
+- The E4M3FN product expands into FP32. Keep D separate from both inputs.
 
 | F7 | Operation | Operand contract |
 | --- | --- | --- |
@@ -134,10 +151,11 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-R5 M (`EvuRvvTop`, 2026-12-29): local DC setup at 400 ps, 100 ps uncertainty
-and 50 ps I/O: frontend +0.006 ps, memory walk +0.070 ps, scalar read +0.050 ps,
-one 64-bit FMA segment −12.909 ps. Whole-unit result pending. These cuts do not
-measure cross-module timing or physical closure.
+R6 Q (`EvuRvvTop`, RTL `c6d2262`, 2026-12-29): local DC setup at 400 ps,
+100 ps uncertainty and 50 ps I/O: frontend +0.031 ps, memory walk +0.064 ps,
+one 64-bit FP conversion block +0.028 ps. The previous R5 FMA segment measured
+−12.909 ps. Whole-unit Q result pending. These cuts do not measure cross-module
+timing or physical closure.
 
 Historical ABI 2 C17 experiment (packed `EvuTop`,
 32 CM2 VRF banks), DC H300 ULVT at TT
