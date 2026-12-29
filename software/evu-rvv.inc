@@ -45,7 +45,12 @@
 .endm
 .macro evu.binary op:req, d:req, a:req, b:req, masked=0
   _evu_check \op, 3
-  _evu_lane \op, \d, \a, \b, \masked, 2
+  /* Only the widening E4M3 product forbids in-place operands. */
+  .if (\op) == 2
+    _evu_lane \op, \d, \a, \b, \masked, 2
+  .else
+    _evu_lane \op, \d, \a, \b, \masked
+  .endif
 .endm
 .macro evu.broadcast op:req, d:req, a:req, b:req, masked=0
   _evu_check \op, 4

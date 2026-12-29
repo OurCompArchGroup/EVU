@@ -51,7 +51,7 @@ object VectorExtension {
   /** Lower into the existing FU fields; legality is independent of VL=0.
     * Block FUs see one 512-bit issue with a separate logical element count.
     */
-  def decode(in: VectorIssueInst, out: VectorIssueInst): Bool = {
+  def decode(in: VectorIssueInst, out: VectorIssueInst, half: Bool): Bool = {
     val group = in.bits(31,25)
     val sub = in.funct3
     val arg = in.rs1
@@ -59,6 +59,7 @@ object VectorExtension {
     val t = in.vconfig.vtype
     val lane = in.funct6 === arithmetic.U
     val exp = lane && sub === 3.U && arg === 0.U
+    val bf16 = lane && sub < 2.U
     val masked = lane && !in.vm
     val amax = group === unary.U && sub === 4.U && arg < 4.U
     val line = group(6,1) === (pack >> 1).U
@@ -114,9 +115,19 @@ object VectorExtension {
       (group === dot.U && sub < 4.U) -> (vl <= 32.U),
       (blockOp && !scale) -> (vl <= 16.U)))
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
-    val overlapOK = (!masked || in.rd =/= 0.U) && (exp || line || broadcast || noOverlap)
+    // Same-width lanes can read their own destination. A broadcast captures
+    // one word, even when that word is inside a multi-register destination.
+    val overlapOK = (!masked || in.rd =/= 0.U) && (exp || bf16 || line || broadcast || noOverlap)
     val valid = tags.map(_._1).reduce(_ || _) || blockOp
-    valid && !t.vlmul_sign && t.vlmul_mag === 0.U && (in.sew === 2.U || (exp && in.sew === 1.U)) &&
-      (exp || in.vstart === 0.U) && overlapOK && (vl === 0.U || lengthOK)
+    val align = VecInit(0.U(3.W), 1.U, 3.U, 7.U)(in.emul)
+    val aligned = !((in.rd | in.rs2 | Mux(bf16, arg, 0.U)) & align).orR
+    val halfLanes = in.sew === 1.U && (bf16 || (exp && half))
+    val nativeLanes = halfLanes || (in.sew === 2.U && (exp || broadcast))
+    // Retain e32,m1 for packed operands, including BF16 following an FP32
+    // conversion. Only natural equal-width streams accept a nonzero start.
+    val packed = in.sew === 2.U && !t.vlmul_sign && !t.vlmul_mag.orR
+    val restart = exp || (bf16 && in.sew === 1.U)
+    valid && (packed || (nativeLanes && aligned)) && (restart || !in.vstart.orR) &&
+      overlapOK && (vl === 0.U || lengthOK)
   }
 }

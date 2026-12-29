@@ -10,7 +10,7 @@ import yunsuan.vector.lowparith.BF16Arithmetic
 case object FPBF16ArithmeticFactory extends FunctionalUnitFactory {
   val latency = 1 + 2 // EXU operand register, then BF16Arithmetic
   def insns: Seq[VectorInstruction] = EvuLowPrecision.entries.filter(_.bf16Arithmetic)
-    .map(e => new LowPrecisionInstruction(e).pipelined(latency))
+    .flatMap(e => Seq(1, 2).map(sew => new LowPrecisionInstruction(e, sew).pipelined(latency)))
   def generate(implicit p: Parameters): FPBF16Arithmetic = new FPBF16Arithmetic
 }
 

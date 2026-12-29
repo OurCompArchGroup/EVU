@@ -332,12 +332,14 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
 
     // The native frontend permits restart for equal-width element streams.
     // Dedicated contexts keep the constant zero start and simple increment.
-    val canRestart = !restrictedInteger && !reductionOnly && lowpEntries.isEmpty
+    val canRestart = !restrictedInteger && !reductionOnly &&
+      (lowpEntries.isEmpty || lowpEntries.exists(_.bf16Arithmetic))
     val start = if (canRestart) dis_inst.vstart else 0.U
     val dis_start = Mux(dis_aligned_slide && dis_slide_up, dis_slide_offset, start)
     when(dis_inst.vstart.orR) {
       assert(canRestart.B && !dis_inst.reduction && !dis_slide && !dis_inst.wide_vd &&
         !dis_inst.wide_vs2 && !dis_ctrl.bool(Elementwise))
+      if (lowpEntries.nonEmpty) { assert(dis_sew === 1.U && lowpMatch(dis_inst, _.bf16Arithmetic)) }
     }
     valid         := true.B
     inst          := dis_inst

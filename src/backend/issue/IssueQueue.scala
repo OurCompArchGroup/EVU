@@ -97,7 +97,7 @@ class IssueQueue(depth: Int, nSeqs: Int, kind: IssueKind)(implicit p: Parameters
     case IssueKind.Execute =>
       when(io.enq.fire) { assert(!op.vmu && !op.rs1_is_rs2) }
       val vdLmul = Mux(op.scalar_to_vd0 || op.reduction || op.writes_mask, 0.U, op.registerEmul(op.wide_vd))
-      val vs1Lmul = Mux(op.reads_vs1_mask, 0.U, op.registerEmul(false.B))
+      val vs1Lmul = Mux(op.reads_vs1_mask || op.scalarVrfSource, 0.U, op.registerEmul(false.B))
       val vs2Lmul = Mux(op.reads_vs2_mask, 0.U, op.registerEmul(op.wide_vs2, op.extendsSource2))
       def reads(a: UInt, b: UInt, d: UInt): UInt =
         Mux(op.renv1, a, 0.U) | Mux(op.renv2, b, 0.U) | Mux(op.renvd, d, 0.U)

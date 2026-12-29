@@ -155,7 +155,7 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
 
   val custom = u.opcode === 0x0b.U
   val ext = WireInit(u)
-  val extOK = VectorExtension.decode(u, ext) && r.extension && r.fs && (u.sew =/= 1.U || r.half)
+  val extOK = VectorExtension.decode(u, ext, r.half) && r.extension && r.fs
   val opOK = RvvDecode(u, r.half, r.frm) && (!u.isOpf || r.fs)
   io.issue := Mux(custom, ext, u)
   // vfcvt.rtz.x.f.v uses the same signed word converter, with a local
