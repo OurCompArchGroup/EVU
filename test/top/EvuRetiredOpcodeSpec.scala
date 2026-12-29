@@ -16,22 +16,8 @@ class EvuRetiredOpcodeSpec extends AnyFlatSpec with ChiselScalatestTester {
       case freechips.rocketchip.tile.MaxHartIdBits => 1
       case freechips.rocketchip.rocket.PgLevels => 3
     }
-    // Command routing needs only the smallest legal Saturn configuration.
-    val ep = EvuParams(
-      enable = true,
-      vlenBits = 128,
-      dlenBits = 64,
-      mlenBits = 64,
-      lanes = 1,
-      dispatchDepth = 1,
-      loadIssueDepth = 1,
-      storeIssueDepth = 1,
-      executeIssueDepth = 1,
-      specialIssueDepth = 1,
-      loadInflightDepth = 8,
-      loadResponseDepth = 8,
-      commandDepth = 4
-    )
+    // Narrow the datapath but use the production command and queue layout.
+    val ep = EvuParams(enable = true, vlenBits = 128, dlenBits = 64, mlenBits = 64)
     test(LazyModule(new EvuTopHarness(ep)).module)
       .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         dut.io.dispatch.valid.poke(false.B)
@@ -60,8 +46,8 @@ class EvuRetiredOpcodeSpec extends AnyFlatSpec with ChiselScalatestTester {
             cycles += 1
           }
           dut.io.completion.valid.expect(true.B)
-          dut.io.completion.bits.opcode.expect(EvuOpcode.Invalid)
-          dut.io.completion.bits.vd.expect(3.U)
+          dut.io.completion.bits.opcode.get.expect(EvuOpcode.Invalid)
+          dut.io.completion.bits.vd.get.expect(3.U)
           dut.io.completion.bits.exception.expect(true.B)
           dut.io.completion.bits.dirtyVs.expect(false.B)
           dut.io.completion.bits.cause.expect(EvuFault.Illegal)

@@ -10,8 +10,26 @@ for command admission, memory requests and completion. Follow a command through
 | Instruction encoding and decode | [insns](src/insns) | [insns](test/insns) |
 | Command lifetime | [control](src/control), [dispatch](src/frontend) | [control](test/control) |
 | Vector backend | [issue](src/backend/issue), [sequencers](src/backend/seq), [register file and forwarding](src/backend/vrf) | [VRF and forwarding](test/backend/vrf) |
-| Execution | [integer](src/exu/int), [floating point](src/exu/fp), [mask and permute](src/exu) | [FP](test/exu/fp), [conversion and reference models](test/exu/fp/cvt) |
+| Execution | [integer](src/exu/int), [floating point](src/exu/fp), [permute](src/exu/PermuteUnit.scala) | [FP](test/exu/fp), [conversion and reference models](test/exu/fp/cvt) |
 | Memory | [address checks](src/mem/preflight), [VMU and HBL2](src/mem) | [preflight](test/mem/preflight), [memory](test/mem) |
+
+## Configuration
+
+Select one [EvuProfile](src/config/EvuParams.scala). The host decoder, EVCAP,
+[issue paths](src/common/Parameters.scala) and RTL exports use that choice.
+
+| Profile | XSAI config | Area / EXU / FU export | Instructions |
+| --- | --- | --- | --- |
+| Base | `DefaultExternalVectorMatrixConfig` | default | Vector, BF16, low precision conversion, AMAX and PACK |
+| Matrix | `MatrixOperandExternalVectorMatrixConfig` | `--matrix` | Base plus matrix conversions, block dot and MX scale encoding |
+| Packed | `PackedE4M3ExternalVectorMatrixConfig` | `--packed` | Matrix plus packed E4M3FN products |
+
+Each of the eight execution IQs supplies one EXU. Multiple contexts can
+share its FUs. The integer EXU and FU exports expose the same widening
+operands as the backend. XSAI uses 32 × 4096-bit registers,
+eight 64-bit lanes and four banks per lane. The four memory command credits
+cover jobs; eight HBL2 sources cover individual transactions. Only the VMU
+coalescer handles partial writes; the HBL2 adapter transfers aligned lines.
 
 ## Low precision and CUTE
 
@@ -37,6 +55,16 @@ per instruction (e32/m1, starts at element 0, VL=valid K). Software supplies A a
 in `vs2` and `descriptor[4:0]`. A distinct destination holds the FP32 seed in
 word 0 and the A/B scales in the low bytes of words 1/2. Only word 0 changes.
 A 2×3×37 MXFP4 projection takes 12 dots (6 outputs × 2 groups, 32 + 5).
+The eight-lane host sends four beats for K=32 and one masked beat for K=5.
+It requires a YunSuan `BlockDotBeat` with a `last` field. Results are consumed
+by handshake: ordinary MX scales and a zero seed can shorten the operation.
+
+`EVCAP[40]` adds MX scale generation after an FP32 absolute maximum. Modes
+40–43 (MXFP4, MXINT4 q/4, E5M2, E4M3FN) encode one magnitude into one UE8M0
+byte at VL=1. They leave the rest of the destination and flags intact. The
+existing AMAX instruction computes four G16 maxima; PACK consumes a supplied
+multiplier and keep mask. Neither produces a G32 scale. NVFP4 keeps its
+separate E4M3 scale and FP32 reciprocal rounding.
 
 CUTE also supports partial tiles. For a few outputs, keeping a quantized
 activation and the FP32 sums in the VRF lets EVU apply bias, BF16 conversion
@@ -49,11 +77,13 @@ The engines share the layout via memory; reduction order and rounding can differ
 Drain EVU stores before `mfence` and the matrix loads. Wait for the matrix
 store's `mrelease`/`macquire` before an EVU epilogue.
 
-For a dense 1×4×32 MXFP4 example on single-core packed XSAI (no accelerator
-CDC), prepacked GEMM took 761.5 cycles on EVU vs 501.5 on CUTE. Including
-activation quantization, bias, BF16 conversion, residual and synchronized
-writeback reversed the result: 795 vs 1,015 cycles (median of six warm runs,
-weights prepacked). Measure the whole operator before choosing an engine.
+For dense 1×4×32 MXFP4 on single-core packed XSAI (no accelerator CDC),
+the R2 candidate (C3 with SW5) took 428 cycles on EVU vs 505.5
+on CUTE for prepacked GEMM. Including activation quantization, bias, BF16
+conversion, residual and synchronized writeback took 568.5 vs 983 cycles.
+At 1×16×32 the full projection took 1,193 vs 995 cycles. These are medians
+of six warm runs with prepacked weights. Measure the whole operator before
+choosing an engine.
 
 ## Timing snapshot
 
@@ -61,21 +91,22 @@ weights prepacked). Measure the whole operator before choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-Whole-unit baseline: v19 (`082b2f7`, packed `EvuTop`, 32 CM2 VRF banks), DC H300 ULVT at TT
+Whole-unit baseline: `edbd514` with YunSuan `43865c4` (packed `EvuTop`,
+32 CM2 VRF banks), DC H300 ULVT at TT
 0.85 V / 85 °C, ideal clocks, zero wire load. Compiled at 400 ps with 100 ps
-setup uncertainty; re-reported the same netlist at 500 ps with 100 ps uncertainty.
+setup uncertainty. Track **400 ps setup WNS** against −70 ps first, then −50 ps.
+Both are interim targets. Negative slack is still a violation. The 500 ps row
+is a reference on the same netlist with the same uncertainty.
 
-| 2 GHz check | WNS | TNS | Violating endpoints |
+| Check | WNS | TNS | Violating endpoints |
 | --- | ---: | ---: | ---: |
-| Setup | −3.635 ps | −5.66 ns | 2,884 |
-| Hold (VRF SRAM D/ADR) | −35.458 ps | −69.275 ns | 2,216 |
+| Setup, 2.5 GHz | −92.904 ps | −7,992.10 ns | 145,282 |
+| Setup, 2 GHz reference | +7.096 ps | 0 ns | 0 |
+| Hold (VRF SRAM D/ADR/WEM) | −35.316 ps | −69.382 ns | 2,239 |
 
-Local DC for `5bdf6b5` + YunSuan `43865c4` (same setup constraints, 50 ps
-I/O delays) found zero setup violations in `FPMatrixBlockDot` and
-`FPLowpConvertPipe` (+100.008 and +100.001 ps at 2 GHz, respectively).
-Cell areas changed from 1,405.86 to 2,776.82 and
-11,157.02 to 11,237.32 µm² respectively. The updated whole-unit run is
-pending. These are pre-layout estimates, not physical timing signoff.
+R2 local DC (50 ps I/O delays) passed setup at 400 ps for the dot, conversion,
+line adapter, tag router and coalescer cuts from XSTop. Whole-unit timing for
+the configuration and queue changes is pending. These are pre-layout estimates.
 
 ## Build in XSAI
 

@@ -94,7 +94,7 @@ class EvuMemoryIO(p: EvuParams) extends Bundle {
 
 class EvuControlSequencerIO(p: EvuParams) extends Bundle {
   val command    = Flipped(Decoupled(new EvuCommand(p)))
-  val completion = Decoupled(new EvuCompletion(p))
+  val completion = Decoupled(new EvuCommandResult(p))
   val flush      = Input(Bool())
   val busy       = Output(Bool())
 }
@@ -108,34 +108,23 @@ class EvuControlSequencer(p: EvuParams) extends Module {
 
   private val active = RegInit(false.B)
   // EvuTop applies VTYPE on acceptance. Only identity travels to completion.
-  private val identity = Reg(new EvuCommandIdentity)
+  private val epoch = Reg(chiselTypeOf(io.command.bits.epoch))
   private val jobId = Reg(chiselTypeOf(io.command.bits.jobId))
 
   io.command.ready := !active && !io.flush
   when(io.command.fire) {
     val cmd = io.command.bits
     assert(cmd.opcode === EvuOpcode.SetVli || cmd.opcode === EvuOpcode.SetVl)
-    identity.pc := cmd.pc
-    identity.opcode := cmd.opcode
-    identity.vd := cmd.vd
-    identity.epoch := cmd.epoch
+    epoch := cmd.epoch
     jobId := cmd.jobId
     active := true.B
   }
 
   io.completion.valid := active && !io.flush
-  io.completion.bits.pc := identity.pc
-  io.completion.bits.tval := 0.U
-  io.completion.bits.tvalValid := false.B
-  io.completion.bits.opcode := identity.opcode
-  io.completion.bits.vd := identity.vd
-  io.completion.bits.exception := false.B
-  io.completion.bits.fflags := 0.U
-  io.completion.bits.vxsat := false.B
-  io.completion.bits.dirtyVs := true.B
-  io.completion.bits.cause := EvuFault.None
+  io.completion.bits.outcome := 0.U.asTypeOf(new EvuCommandOutcome)
+  io.completion.bits.outcome.dirtyVs := true.B
   io.completion.bits.jobId := jobId
-  io.completion.bits.epoch := identity.epoch
+  io.completion.bits.epoch := epoch
 
   when(io.completion.fire) {
     active := false.B

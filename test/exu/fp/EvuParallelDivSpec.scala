@@ -28,7 +28,7 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
     val flagsValid = Output(Bool())
     val busy = Output(Bool())
   })
-  val divider = Module(new FPDivSqrt(parallelFp32 = true))
+  val divider = Module(new FPDivSqrt)
   divider.io.iss.valid := io.valid
   divider.io.iss.op := 0.U.asTypeOf(divider.io.iss.op)
   divider.io.iss.op.funct3 := VectorConsts.OPFVV
@@ -43,7 +43,6 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
   divider.io.iss.op.wmask := io.mask
   divider.io.iss.op.tail := true.B
   divider.io.write.ready := io.ready
-  divider.io.scalar_write.ready := true.B
   io.result := divider.io.write.bits.data
   io.resultMask := divider.io.write.bits.mask
   io.resultValid := divider.io.write.valid
@@ -58,8 +57,7 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
     case freechips.rocketchip.tile.MaxHartIdBits => 1
     case freechips.rocketchip.rocket.PgLevels => 3
   }
-  private implicit val parameters: Parameters = EvuVectorParameters(base, 4096, 512, 512,
-    VectorParams.lgvParams.copy(parallelFp32Div = true))
+  private implicit val parameters: Parameters = EvuVectorParameters(base, VectorParams(xiangshan.evu.EvuParams(vlenBits = 4096, dlenBits = 512, mlenBits = 512, vrfBanks = 8)))
   private def word(value: Float): BigInt = BigInt(java.lang.Float.floatToRawIntBits(value).toLong & 0xffffffffL)
   private def pack(values: Seq[BigInt]): BigInt = values.zipWithIndex.foldLeft(BigInt(0)) {
     case (result, (value, index)) => result | (value << (32 * index))
@@ -68,10 +66,10 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
   behavior of "Parallel FP32 division and square root"
 
   it should "retain scalar estimates and FP16 while issuing FP32 arithmetic by element group" in {
-    val wide = SIMDFPDivSqrtFactory.insns
+    val wide = FPDivSqrtFactory.insns
     wide.count(_.lookup(Elementwise).value == 0) shouldBe 4
     wide.filter(_.lookup(Elementwise).value == 0).foreach(_.lookup(SEW).value shouldBe BigInt(2))
-    FPDivSqrtFactory.insns.foreach(_.lookup(Elementwise).value shouldBe BigInt(1))
+    wide.filter(_.lookup(SEW).value == 1).foreach(_.lookup(Elementwise).value shouldBe BigInt(1))
   }
 
   it should "join early special results with normal lanes and hold the full result under backpressure" in {

@@ -28,6 +28,13 @@ class SequencerIO[T <: Data](issType: T)(implicit p: Parameters) extends CoreBun
 class IndexedSequencerIO[T <: Data](issType: T)(implicit p: Parameters) extends SequencerIO(issType) {
   val queuedWrites = Input(UInt(32.W))
   def hasOlderWrite(eg: UInt): Bool = older_writes(eg) || queuedWrites(eg >> log2Ceil(egsPerVReg))
+  // WAR and WAW query the same destination. Decode the resident row while
+  // the live masks are forming. An exception may waive WAW, never WAR.
+  def destinationBlocked(eg: UInt, waiveWaw: Bool = false.B): Bool = {
+    val row = UIntToOH(eg, egsTotal)
+    val queued = queuedWrites(eg >> log2Ceil(egsPerVReg))
+    (older_reads & row).orR || (!waiveWaw && (queued || (older_writes & row).orR))
+  }
 }
 
 abstract class Sequencer[T <: Data](implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
@@ -37,23 +44,45 @@ abstract class Sequencer[T <: Data](implicit p: Parameters) extends CoreModule()
   def accepts(inst: VectorIssueInst): Bool
 
   // A naturally aligned LMUL group occupies at most one octet of registers.
-  // Only the EG progress within that octet changes on issue. Generic segmented
-  // memory operations can span octets, so they retain the full bitmap.
+  // Only the EG progress within that octet changes on issue.
   protected val windowEgs = 8 * egsPerVReg
   private val windowBits = log2Ceil(windowEgs)
-  protected val memoryEgs = if (vParams.evuCommandSubset) windowEgs else egsTotal
   protected def expand(mask: UInt, reg: UInt): UInt =
     if (mask.getWidth == egsTotal) mask
     else Cat((3 to 0 by -1).map(i => Mux(reg(4, 3) === i.U, mask, 0.U)))
-  protected def initialMask(reg: UInt, emul: UInt, enable: Bool): UInt = {
+  protected def writeIntent(mask: UInt): UInt = {
+    // Only progress changes on grant. The register octet is constant from
+    // dispatch to tail and fans out across all readers of this writer.
+    val octet = RegEnable(UIntToOH(io.dis.bits.rd(4, 3), 4), io.dis.fire)
+    Cat((3 to 0 by -1).map(i => Mux(octet(i), mask, 0.U)))
+  }
+  protected def initialMask(reg: UInt, emul: UInt, enable: Bool, firstOnly: Bool = false.B): UInt = {
     val rows = get_arch_mask(reg(2, 0).pad(5), emul)(7, 0)
     val mask = FillInterleaved(egsPerVReg, rows)
     when(enable) { assert(expand(mask, reg) === FillInterleaved(egsPerVReg, get_arch_mask(reg, emul))) }
-    Mux(enable, mask, 0.U)
+    val first = UIntToOH(reg(2, 0) << log2Ceil(egsPerVReg), windowEgs)
+    Mux(enable, Mux(firstOnly, first, mask), 0.U)
   }
   protected def memoryProgress(cmd: VectorIssueInst): UInt =
-    if (vParams.evuCommandSubset) initialMask(cmd.rd, cmd.emul, true.B)
-    else FillInterleaved(egsPerVReg, memoryRegisterMask(cmd))
+    initialMask(cmd.rd, cmd.emul, true.B, cmd.firstMemoryEgOnly)
+
+  // With one response per EG the first address includes vstart, then each
+  // accepted non-tail beat moves exactly one row. A narrower memory port
+  // can revisit a row and still needs the full element-index calculation.
+  protected def memoryEg(inst: VectorIssueInst, eidx: UInt, advance: Bool): UInt = {
+    val indexed = getEgId(inst.rd, eidx, inst.bits(13, 12), false.B)(log2Ceil(egsTotal) - 1, 0)
+    if (mLen != dLen) indexed else {
+      val row = Reg(chiselTypeOf(indexed))
+      val cmd = io.dis.bits
+      when(io.dis.fire) {
+        row := getEgId(cmd.rd, cmd.vstart, cmd.bits(13, 12), false.B)
+      }.elsewhen(advance) {
+        row := row + 1.U
+      }
+      when(io.busy) { assert(row === indexed, "VMU row lost alignment with element index") }
+      row
+    }
+  }
   protected def retireEg(mask: UInt, reg: UInt, eg: UInt, advance: Bool): UInt = {
     if (mask.getWidth == egsTotal) mask & ~Mux(advance, UIntToOH(eg, egsTotal), 0.U)
     else {
@@ -68,8 +97,7 @@ abstract class Sequencer[T <: Data](implicit p: Parameters) extends CoreModule()
   // In EVU, a tail grant releases its context at the edge. Another idle
   // context may accept the next instruction, but the retiring one must not
   // feed FU arbitration back into IQ dequeue, age capture and prefetch.
-  protected def dispatchReady(occupied: Bool, retiring: => Bool): Bool =
-    if (vParams.evuCommandSubset) !occupied else !occupied || retiring
+  protected def dispatchReady(occupied: Bool): Bool = !occupied
 
   def get_head_mask(bit_mask: UInt, eidx: UInt, eew: UInt, len: Int) = {
     val lenOffBits = log2Ceil(len / 8)

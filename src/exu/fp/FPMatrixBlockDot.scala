@@ -15,7 +15,7 @@ case object FPMatrixBlockDotFactory extends FunctionalUnitFactory {
   * The sequencer issues one EG; the descriptor retains the logical K count.
   */
 class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
-  require(dLen == 512 && vParams.matrixOperandFormats)
+  require(dLen == 512 && vParams.evu.profile.hasMatrixOps)
   private val dot = Module(new MatrixBlockDot(8))
   private val issue = io.iss.op
   private val mode = EvuNative.mode(issue.scalar)
@@ -34,17 +34,33 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   dot.io.cmd.bits.scaleW := metadata(2)(7, 0)
   io.stall := valid || !dot.io.cmd.ready
 
+  // Both operands have the same layout for the entire command. Decode it
+  // while capturing the operands, before the beat mux and lane multipliers.
+  private val packed4 = RegEnable(EvuNative.nibbleDot(mode), io.iss.valid)
   private val beat = RegInit(0.U(2.W))
   private def chunk(data: UInt): UInt = {
     val bytes = data(255, 0).asTypeOf(Vec(4, UInt(64.W)))
     val nibbles = data(127, 0).asTypeOf(Vec(4, UInt(32.W)))
-    Mux(EvuNative.nibbleDot(EvuNative.mode(op.scalar)), nibbles(beat), bytes(beat))
+    Mux(packed4, nibbles(beat), bytes(beat))
   }
-  dot.io.in.valid := valid
+  // Valid K is nonzero. K-1 names both the last beat and its last lane,
+  // including a completely full final beat for multiples of eight.
+  private val lastIndex = RegEnable((EvuNative.dotCount(issue.scalar) - 1.U)(4, 0), io.iss.valid)
+  private val finalBeat = beat === lastIndex(4, 3)
+  private val tailMask = VecInit.tabulate(8)(i => i.U <= lastIndex(2, 0)).asUInt
+  private val sending = RegInit(false.B)
+  dot.io.in.valid := sending
   dot.io.in.bits.a := chunk(op.rvs2_data)
   dot.io.in.bits.w := chunk(op.rvs1_data)
-  dot.io.in.bits.mask := VecInit.tabulate(8)(i => Cat(beat, i.U(3.W)) < EvuNative.dotCount(op.scalar)).asUInt
-  when(io.iss.valid) { beat := 0.U }.elsewhen(dot.io.in.fire) { beat := beat + 1.U }
+  dot.io.in.bits.mask := Mux(finalBeat, tailMask, "hff".U)
+  dot.io.in.bits.last := finalBeat
+  when(io.iss.valid) {
+    beat := 0.U
+    sending := true.B
+  }.elsewhen(dot.io.in.fire) {
+    beat := beat + 1.U
+    sending := !finalBeat
+  }
 
   io.write.valid := valid && dot.io.out.valid
   io.write.bits.eg := op.wvd_eg
@@ -60,6 +76,4 @@ class FPMatrixBlockDot(implicit p: Parameters) extends IterativeFunctionalUnit {
   io.set_fflags.valid := dot.io.out.fire
   io.set_fflags.bits := dot.io.out.bits.fflags
   io.set_vxsat := false.B
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

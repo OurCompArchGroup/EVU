@@ -7,7 +7,8 @@ import freechips.rocketchip.diplomacy.{DisableMonitors, LazyModule}
 import freechips.rocketchip.tile.TileVisibilityNodeKey
 import org.chipsalliance.cde.config.Parameters
 import org.scalatest.flatspec.AnyFlatSpec
-import xiangshan.evu.{EvuParams, EvuSaturnParams}
+import xiangshan.evu.EvuParams
+import xiangshan.evu.common.VectorParams
 import xiangshan.evu.adapter.EvuVectorParameters
 import xiangshan.evu.area.{EvuAreaMain, EvuAreaTop}
 import xiangshan.evu.mem.LoadOrderBuffer
@@ -17,16 +18,16 @@ class EvuLoadOrderBufferSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   for (depth <- Seq(32, 16)) {
     it should s"drain out-of-order replies with 32 order slots and $depth data slots" in {
-      val ep = EvuParams(enable = true, loadResponseDepth = depth)
-      val vp = EvuSaturnParams.vectorParams(ep, unifiedCommands = true, debugVrf = false, diagnosticCounters = false)
-      assert(vp.vlifqEntries == 32 && vp.vlrobEntries == depth)
+      val ep = EvuParams(enable = true)
+      val vp = VectorParams(ep)
+      assert(ep.loadInflightDepth == 32 && ep.loadResponseDepth == 32)
       val base = EvuAreaMain.parameters
       val area = DisableMonitors { local => LazyModule(new EvuAreaTop(ep)(local)) }(base)
       implicit val p: Parameters = EvuVectorParameters(base.alterPartial {
         case TileVisibilityNodeKey => area.evu.visibilityNode
-      }, ep.vlenBits, ep.dlenBits, ep.mlenBits, vp)
+      }, vp)
 
-      test(new LoadOrderBuffer(vp.vlifqEntries, vp.vlrobEntries)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      test(new LoadOrderBuffer(ep.loadInflightDepth, depth)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         val reserve = dut.io.reserve
         val push = dut.io.push
         val deq = dut.io.deq

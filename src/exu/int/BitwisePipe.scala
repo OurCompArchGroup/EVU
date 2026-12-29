@@ -46,6 +46,4 @@ class BitwisePipe(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) 
   io.set_vxsat := false.B
   io.set_fflags.valid := false.B
   io.set_fflags.bits := DontCare
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

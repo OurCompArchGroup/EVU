@@ -9,11 +9,9 @@ import xscache.coupledL2.MatrixKey
 import xiangshan.evu._
 
 /** Synthesis boundary, not a traffic generator or memory model. */
-class EvuAreaTop(val ep: EvuParams,
-    val keepPerf: Boolean = false, val addressBits: Int = 48)
-    (implicit p: Parameters) extends LazyModule {
+class EvuAreaTop(val ep: EvuParams)(implicit p: Parameters) extends LazyModule {
   require(!ep.enableDifftest, "Area export must not instantiate the debug VRF shadow")
-  require(addressBits >= 32 && addressBits <= 56)
+  val addressBits = 48
   val evu = LazyModule(new EvuTop(ep))
   val boundary = TLManagerNode(Seq(TLSlavePortParameters.v1(
     Seq(TLSlaveParameters.v1(
@@ -32,13 +30,12 @@ class EvuAreaTopImp(outer: EvuAreaTop) extends LazyModuleImp(outer) {
   private val (bus, edge) = outer.boundary.in.head
   val io = IO(new Bundle {
     val dispatch = Flipped(Decoupled(new EvuDispatchRequest(ep)))
-    val completion = Decoupled(new EvuCompletion(ep))
+    val completion = Decoupled(new EvuClientResult(ep, cpuOwnedPc = false))
     val drain = Flipped(new EvuDrainIO)
     val flush = Input(Bool())
     val busy = Output(Bool())
     val jobStatus = Output(Vec(ep.commandDepth, UInt(3.W)))
     val jobEpoch = Output(UInt(2.W))
-    val perf = Option.when(outer.keepPerf)(Output(new EvuPerf))
     val a = Decoupled(new TLBundleA(edge.bundle))
     val d = Flipped(Decoupled(new TLBundleD(edge.bundle)))
   })
@@ -53,7 +50,6 @@ class EvuAreaTopImp(outer: EvuAreaTop) extends LazyModuleImp(outer) {
   io.busy := evu.busy
   io.jobStatus := evu.jobStatus
   io.jobEpoch := evu.jobEpoch
-  io.perf.foreach(_ := evu.perf)
   io.a <> bus.a
   bus.d <> io.d
   bus.b.valid := false.B

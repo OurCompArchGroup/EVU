@@ -30,7 +30,7 @@ class GatherUnit(implicit p: Parameters) extends CoreModule()(p) with HasVectorP
   val eidx_buffer = Module(new Queue(UInt(64.W), 2))
 
   io.vps.ready := q.io.enq.ready
-  q.io.enq.valid := io.vps.valid && !io.vps.bits.vmu
+  q.io.enq.valid := io.vps.valid
   q.io.enq.bits := io.vps.bits
   io.vxs.gather_eidx <> eidx_buffer.io.deq
 

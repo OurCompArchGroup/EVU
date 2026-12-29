@@ -321,6 +321,6 @@ class EvuDispatchAdapterSpec extends AnyFlatSpec with ChiselScalatestTester with
   it should "fit the scalar AMU payload and keep the architectural register count fixed" in {
     new EvuCoreCommand(ep).getWidth should be <= 512
     new EvuDispatchRequest(ep).getWidth shouldBe 342
-    intercept[IllegalArgumentException](EvuParams(vectorRegs = 64))
+    EvuParams().vectorRegs shouldBe 32
   }
 }

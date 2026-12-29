@@ -23,9 +23,7 @@ case object FPCmpFactory extends FunctionalUnitFactory {
 }
 
 class FPCompPipe(implicit p: Parameters)
-    extends PipelinedFunctionalUnit(if (p(VectorParamsKey).fp32MinMaxTree)
-      VectorFastPaths.minMaxLatency(p(VectorParamsKey).dLen) +
-        (if (p(VectorParamsKey).singleGroupMinMax) 1 else 0) else 2)(p) with HasFPUParameters {
+    extends PipelinedFunctionalUnit(VectorFastPaths.minMaxLatency(p(VectorParamsKey).dLen) + 1)(p) with HasFPUParameters {
   val supported_insns = FPCmpFactory.insns
 
   io.stall := false.B
@@ -136,59 +134,53 @@ class FPCompPipe(implicit p: Parameters)
     io.write.bits.mask := 0xffffffffL.U(dLen.W)
     io.set_fflags.bits := 0.U
   }
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 
-  if (vParams.fp32MinMaxTree) {
-    val treeLatency = VectorFastPaths.minMaxLatency(dLen)
-    val tree = Module(new FPMinMaxTree(dLen))
-    val input = io.pipe(0)
-    val block = xiangshan.evu.EvuBlock.amax(input.bits.funct3, input.bits.funct6)
-    tree.io.valid := input.valid && (input.bits.acc_tree || input.bits.acc_direct || block)
-    tree.io.source := Mux(block, rvs2_data & Fill(dLen / 32, "h7fffffff".U(32.W)), rvs2_data)
-    tree.io.minimum := input.bits.opff6 === OPFFunct6.fredmin
-    val treeOutput = io.pipe(treeLatency - 1)
-    if (dLen == 512) {
-      val op = treeOutput.bits
-      val collecting = treeOutput.valid && xiangshan.evu.EvuBlock.amax(op.funct3, op.funct6)
-      val words = Reg(Vec(3, UInt(32.W)))
-      val nan = tree.io.result(30,23).andR && tree.io.result(22,0).orR
-      val value = Mux(nan, 0.U, tree.io.result) // MAX(+0, all-NaN block)
-      when(collecting) {
-        when(!op.tail) { words(op.eidx(5,4)) := value }
-        val shift = op.rs1(1,0) << 7
-        io.write.valid := op.tail
-        io.write.bits.eg := op.wvd_eg
-        io.write.bits.data := (Cat(value, words.asUInt) << shift)(511,0)
-        io.write.bits.mask := (Fill(128, true.B) << shift).pad(512)(511,0)
-        io.set_fflags.valid := true.B
-        io.set_fflags.bits := tree.io.flags
-      }
-    }
-    when(treeOutput.valid && treeOutput.bits.acc_tree) {
-      io.write.valid := true.B
-      io.write.bits.eg := treeOutput.bits.wvd_eg
-      io.write.bits.mask := 0xffffffffL.U(dLen.W)
-      io.write.bits.data := Mux(treeOutput.bits.acc_empty, treeOutput.bits.rvs2_data(31, 0), tree.io.result)
+  val treeLatency = VectorFastPaths.minMaxLatency(dLen)
+  val tree = Module(new FPMinMaxTree(dLen))
+  val input = io.pipe(0)
+  val block = xiangshan.evu.EvuBlock.amax(input.bits.funct3, input.bits.funct6)
+  tree.io.valid := input.valid && (input.bits.acc_tree || input.bits.acc_direct || block)
+  tree.io.source := Mux(block, rvs2_data & Fill(dLen / 32, "h7fffffff".U(32.W)), rvs2_data)
+  tree.io.minimum := input.bits.opff6 === OPFFunct6.fredmin
+  val treeOutput = io.pipe(treeLatency - 1)
+  if (dLen == 512) {
+    val op = treeOutput.bits
+    val collecting = treeOutput.valid && xiangshan.evu.EvuBlock.amax(op.funct3, op.funct6)
+    val words = Reg(Vec(3, UInt(32.W)))
+    val nan = tree.io.result(30,23).andR && tree.io.result(22,0).orR
+    val value = Mux(nan, 0.U, tree.io.result) // MAX(+0, all-NaN block)
+    when(collecting) {
+      when(!op.tail) { words(op.eidx(5,4)) := value }
+      val shift = op.rs1(1,0) << 7
+      io.write.valid := op.tail
+      io.write.bits.eg := op.wvd_eg
+      io.write.bits.data := (Cat(value, words.asUInt) << shift)(511,0)
+      io.write.bits.mask := (Fill(128, true.B) << shift).pad(512)(511,0)
       io.set_fflags.valid := true.B
-      io.set_fflags.bits := Mux(treeOutput.bits.acc_empty, 0.U, tree.io.flags)
+      io.set_fflags.bits := tree.io.flags
     }
-    if (vParams.singleGroupMinMax) {
-      // Seventeen operands need one more registered comparison than the 16-input tree.
-      val directValid = treeOutput.valid && treeOutput.bits.acc_direct
-      val (seedResult, seedInvalid) = FP32MinMax(tree.io.result, treeOutput.bits.rvs1_data(31, 0),
-        treeOutput.bits.opff6 === OPFFunct6.fredmin)
-      val directResult = RegEnable(seedResult, directValid)
-      val directFlags = RegEnable(tree.io.flags | Cat(seedInvalid, 0.U(4.W)), directValid)
-      val directOutput = io.pipe(treeLatency)
-      when(directOutput.valid && directOutput.bits.acc_direct) {
-        io.write.valid := true.B
-        io.write.bits.eg := directOutput.bits.wvd_eg
-        io.write.bits.mask := 0xffffffffL.U(dLen.W)
-        io.write.bits.data := directResult
-        io.set_fflags.valid := true.B
-        io.set_fflags.bits := directFlags
-      }
-    }
+  }
+  when(treeOutput.valid && treeOutput.bits.acc_tree) {
+    io.write.valid := true.B
+    io.write.bits.eg := treeOutput.bits.wvd_eg
+    io.write.bits.mask := 0xffffffffL.U(dLen.W)
+    io.write.bits.data := Mux(treeOutput.bits.acc_empty, treeOutput.bits.rvs2_data(31, 0), tree.io.result)
+    io.set_fflags.valid := true.B
+    io.set_fflags.bits := Mux(treeOutput.bits.acc_empty, 0.U, tree.io.flags)
+  }
+  // Seventeen operands need one more registered comparison than the 16-input tree.
+  val directValid = treeOutput.valid && treeOutput.bits.acc_direct
+  val (seedResult, seedInvalid) = FP32MinMax(tree.io.result, treeOutput.bits.rvs1_data(31, 0),
+    treeOutput.bits.opff6 === OPFFunct6.fredmin)
+  val directResult = RegEnable(seedResult, directValid)
+  val directFlags = RegEnable(tree.io.flags | Cat(seedInvalid, 0.U(4.W)), directValid)
+  val directOutput = io.pipe(treeLatency)
+  when(directOutput.valid && directOutput.bits.acc_direct) {
+    io.write.valid := true.B
+    io.write.bits.eg := directOutput.bits.wvd_eg
+    io.write.bits.mask := 0xffffffffL.U(dLen.W)
+    io.write.bits.data := directResult
+    io.set_fflags.valid := true.B
+    io.set_fflags.bits := directFlags
   }
 }

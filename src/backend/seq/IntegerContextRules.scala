@@ -18,14 +18,14 @@ object IntegerContextRules extends HasVectorConsts {
       Seq(OPIFunct6.rgather.litValue, OPIFunct6.slideup.litValue, OPIFunct6.slidedown.litValue).contains(f6)
     i.lookup(SEW).value == 2 && (arithmetic || permute)
   }
-  def accepts(inst: VectorIssueInst, datapath: Int, aligned: Boolean, group: Boolean): Bool = {
+  def accepts(inst: VectorIssueInst, datapath: Int): Bool = {
     val t = inst.vconfig.vtype
     val offset = Mux(inst.funct3 === OPIVX, inst.rs1_data, inst.imm5)
     val gather = inst.funct3.isOneOf(OPIVI, OPIVX) && inst.opif6 === OPIFunct6.rgather &&
       offset < t.vlMax
     val arithmetic = arithmeticOps.map(inst.opif6 === _).reduce(_ || _)
-    val slide = VectorFastPaths.alignedSlide(inst, datapath, aligned) ||
-      VectorFastPaths.singleGroupSlide(inst, datapath, group)
+    val slide = VectorFastPaths.alignedSlide(inst, datapath) ||
+      VectorFastPaths.singleGroupSlide(inst, datapath)
     // Ordinary elementwise operations can advance through all EGs of one
     // register. Indexed operations still require the single-group fast path.
     !inst.vmu && inst.vm && inst.vstart === 0.U && t.vsew === 2.U &&

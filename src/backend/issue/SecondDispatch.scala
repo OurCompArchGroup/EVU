@@ -39,7 +39,7 @@ class SecondDispatch(paths: Seq[VXIssuePathParams])(implicit p: Parameters)
   private val excluded = Seq(Reduction, UsesGatherUnit, Wide2VD, Wide2VS2, WritesScalar,
     AlwaysReadsVM, ScalarToVD0, ReadsVS1AsMask, ReadsVS2AsMask, WritesAsMask, UsesNarrowingSext)
   private val table = for {
-    (path, i) <- paths.zipWithIndex if path.depth > 0
+    (path, i) <- paths.zipWithIndex
     op <- path.insns if op.lookup(WritesVD).value == 1 &&
       !excluded.exists(field => op.lookup(field).value != 0)
   } yield op.append(PathId(i.U))
@@ -48,8 +48,7 @@ class SecondDispatch(paths: Seq[VXIssuePathParams])(implicit p: Parameters)
     def single(inst: VectorIssueInst): Bool = inst.opcode === opcVector && inst.vm && inst.vstart === 0.U &&
         !inst.vconfig.vtype.vill && !inst.vconfig.vtype.vlmul_sign &&
         inst.vconfig.vtype.vlmul_mag === 0.U && inst.emul === 0.U &&
-        inst.sew === 2.U && inst.vconfig.vl <= (vLen / 32).U &&
-        !(inst.funct3 === OPIVI && inst.opif6 === OPIFunct6.mvnrr)
+        inst.sew === 2.U && inst.vconfig.vl <= (vLen / 32).U
     val dec = new VectorDecoder(io.incoming, table, Seq(PathId, ReadsVS1, ReadsVS2))
     io.decoded.path := Mux(single(io.incoming) && dec.matched, UIntToOH(dec.uint(PathId), paths.size), 0.U)
     io.decoded.vs1 := dec.bool(ReadsVS1)

@@ -17,17 +17,20 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
       case freechips.rocketchip.tile.XLen => 64
       case freechips.rocketchip.tile.MaxHartIdBits => 1
       case freechips.rocketchip.rocket.PgLevels => 3
-    }, 512, 256, 128, VectorParams.lgvParams)
+    }, VectorParams(xiangshan.evu.EvuParams(vlenBits = 512, dlenBits = 256, mlenBits = 128, vrfBanks = 8)))
 
   it should "route back-to-back responses using saved grants and preserve individual masked bytes" in {
     implicit val p: Parameters = parameters
-    test(new AraRegisterFile(Seq(2, 1), Seq(1), 1, 1, 4, "vrf_synchronous"))
+    test(new AraRegisterFile(Seq(2, 1), Seq(1), 1, 1, 4, "vrf_synchronous",
+      Seq(xiangshan.evu.backend.VrfWritePort(0, (0 until 4).toSet))))
       .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         val ports = Seq(dut.io.read(0)(0), dut.io.read(0)(1), dut.io.read(1)(0), dut.io.mask_read(0)(0))
         ports.foreach { port =>
           port.req.valid.poke(false.B)
           port.req.bits.lastOperand.poke(false.B)
         }
+        dut.io.llOwners(0).valid.poke(false.B)
+        dut.io.llOwners(0).bits.poke(0.U)
         dut.io.ll_writes(0).valid.poke(false.B)
         val reservation = dut.io.pipe_write_reqs(0)
         reservation.request.poke(false.B)
@@ -151,7 +154,7 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   it should "retry a promoted hint, reject rewritten data and never retag an evicted row" in {
     implicit val p: Parameters = parameters
-    test(new RegisterReadCollector(writePorts = 1, fixedLatency = true))
+    test(new RegisterReadCollector(writePorts = 1))
       .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         val io = dut.io
         val req = io.client.req
@@ -267,7 +270,7 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   it should "sustain one returning EG per cycle without reading beyond the last hint" in {
     implicit val p: Parameters = parameters
-    test(new RegisterReadCollector(fixedLatency = true)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+    test(new RegisterReadCollector()).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
       val io = dut.io
       io.bypass.poke(false.B)
       io.client.req.valid.poke(true.B)
@@ -294,7 +297,7 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   it should "retry the first row across a register boundary before advancing the hint" in {
     implicit val p: Parameters = parameters
-    test(new RegisterReadCollector(fixedLatency = true)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+    test(new RegisterReadCollector()).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
       val io = dut.io
       val rows = Seq(6, 7, 32, 33)
       var served = 0
@@ -331,7 +334,7 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   it should "refill the address stage when the other source catches up" in {
     implicit val p: Parameters = parameters
-    test(new RegisterReadCollector(fixedLatency = true)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+    test(new RegisterReadCollector()).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
       val io = dut.io
       io.bypass.poke(false.B)
       io.client.req.bits.lastOperand.poke(false.B)
@@ -363,7 +366,7 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
 
   it should "reuse a complete row for a same-EG hint only until a matching write" in {
     implicit val p: Parameters = parameters
-    test(new RegisterReadCollector(writePorts = 1, fixedLatency = true))
+    test(new RegisterReadCollector(writePorts = 1))
       .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         val io = dut.io
         io.client.req.valid.poke(true.B)
@@ -418,50 +421,50 @@ class EvuSynchronousVrfSpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.client.req.bits.eg.poke(3.U)
       dut.io.client.req.valid.poke(true.B)
       dut.io.client.req.ready.expect(false.B)
-      dut.io.memory.req.valid.expect(true.B)
-      dut.io.grantWait.expect(false.B)
-      dut.io.responseWait.expect(true.B)
-      dut.clock.step()
-      dut.io.memory.req.valid.expect(false.B)
-      dut.io.memory.resp.valid.poke(true.B)
+      def grant(eg: Int): Unit = {
+        dut.io.memory.req.valid.expect(false.B)
+        dut.io.responseWait.expect(true.B)
+        dut.clock.step()
+        dut.io.memory.req.valid.expect(true.B)
+        dut.io.memory.req.bits.eg.expect(eg.U)
+        dut.io.memory.speculative.expect(false.B)
+        dut.clock.step()
+        dut.io.memory.resp.valid.poke(true.B)
+      }
+      grant(3)
+      // A new demand arrives on the stale response cycle. It is offered
+      // through the address register and receives a fresh one-cycle reply.
       dut.io.client.req.bits.eg.poke(4.U)
       dut.io.client.req.ready.expect(false.B)
-      // Discard the stale response and launch the changed request together.
+      dut.clock.step()
+      dut.io.memory.resp.valid.poke(false.B)
       dut.io.memory.req.valid.expect(true.B)
       dut.io.memory.req.bits.eg.expect(4.U)
-      dut.clock.step()
-      dut.io.memory.resp.valid.poke(false.B)
-      dut.io.memory.req.valid.expect(false.B)
-      dut.io.client.req.valid.poke(false.B)
-      dut.io.memory.resp.valid.poke(true.B)
-      dut.io.client.req.ready.expect(false.B)
-      dut.clock.step()
-      dut.io.memory.resp.valid.poke(false.B)
-      dut.io.client.req.valid.poke(true.B)
-      dut.io.memory.req.valid.expect(true.B)
       dut.clock.step()
       dut.io.memory.resp.valid.poke(true.B)
       dut.io.invalidate(0).valid.poke(true.B)
-      dut.io.client.req.ready.expect(false.B) // discard stale data, retry the same EG
+      dut.io.client.req.ready.expect(false.B)
+      dut.clock.step()
+      dut.io.invalidate(0).valid.poke(false.B)
+      dut.io.memory.resp.valid.poke(false.B)
       dut.io.memory.req.valid.expect(true.B)
       dut.io.memory.req.bits.eg.expect(4.U)
       dut.clock.step()
-      dut.io.invalidate(0).valid.poke(false.B)
+      dut.io.memory.resp.valid.poke(true.B)
       dut.io.memory.resp.bits.poke(0x222.U)
       dut.io.client.req.ready.expect(true.B)
       dut.io.client.resp.expect(0x222.U)
       dut.clock.step()
       dut.io.memory.resp.valid.poke(false.B)
-      dut.clock.step()
+      grant(4)
       dut.reset.poke(true.B)
-      dut.io.memory.resp.valid.poke(true.B)
       dut.io.client.req.ready.expect(false.B)
       dut.io.memory.req.valid.expect(false.B)
       dut.clock.step()
       dut.reset.poke(false.B)
       dut.io.memory.resp.valid.poke(false.B)
       dut.io.client.req.ready.expect(false.B)
-      dut.io.memory.req.valid.expect(true.B)
+      dut.io.memory.req.valid.expect(false.B)
     }
   }
 }

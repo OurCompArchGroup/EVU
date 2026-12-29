@@ -18,8 +18,9 @@ class EvuWriteCompletionSpec extends AnyFlatSpec with ChiselScalatestTester {
       case freechips.rocketchip.tile.XLen => 64
       case freechips.rocketchip.tile.MaxHartIdBits => 1
       case freechips.rocketchip.rocket.PgLevels => 3
-    }, 512, 256, 256, VectorParams.lgvParams.copy(debugVrf = true))
-    test(new AraRegisterFile(Seq(1), Seq(1), 1, 1, 4, "vrf_write_commit", trackWrites = true))
+    }, VectorParams(xiangshan.evu.EvuParams(vlenBits = 512, dlenBits = 256, mlenBits = 256, vrfBanks = 8, enableDifftest = true)))
+    test(new AraRegisterFile(Seq(1), Seq(1), 1, 1, 4, "vrf_write_commit",
+      Seq(xiangshan.evu.backend.VrfWritePort(0, (0 until 4).toSet))))
       .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         dut.io.read(0)(0).req.valid.poke(false.B)
         dut.io.mask_read(0)(0).req.valid.poke(false.B)
@@ -34,8 +35,8 @@ class EvuWriteCompletionSpec extends AnyFlatSpec with ChiselScalatestTester {
         dut.io.ll_writes(0).bits.eg.poke(0.U)
         dut.io.ll_writes(0).bits.mask.poke(0xffffffffL.U)
         dut.io.ll_writes(0).bits.data.poke(0x12345678L.U)
-        dut.io.llOwners.get(0).valid.poke(true.B)
-        dut.io.llOwners.get(0).bits.poke(7.U)
+        dut.io.llOwners(0).valid.poke(true.B)
+        dut.io.llOwners(0).bits.poke(7.U)
         dut.io.ll_writes(0).ready.expect(true.B)
         dut.clock.step()
         dut.io.ll_writes(0).valid.poke(false.B)
@@ -44,17 +45,33 @@ class EvuWriteCompletionSpec extends AnyFlatSpec with ChiselScalatestTester {
         dut.io.pipe_writes(0).bits.mask.poke(((BigInt(1) << 256) - 1).U)
         dut.io.pipe_writes(0).bits.data.poke(0.U)
         for (_ <- 0 until 3) {
-          dut.io.pendingWrites.get(0).valid.expect(true.B)
-          dut.io.pendingWrites.get(0).bits.vat.expect(7.U)
-          dut.io.pendingWrites.get(0).bits.mask.expect(0xffffffffL.U)
+          dut.io.pendingWrites(0).valid.expect(true.B)
+          dut.io.pendingWrites(0).bits.vat.expect(7.U)
+          dut.io.pendingWrites(0).bits.mask.expect(0xffffffffL.U)
           dut.io.writeCommits.get(0).valid.expect(false.B)
           dut.clock.step()
         }
         dut.io.pipe_writes(0).valid.poke(false.B)
         dut.io.writeCommits.get(0).valid.expect(true.B)
         dut.clock.step()
-        dut.io.pendingWrites.get(0).valid.expect(false.B)
+        dut.io.pendingWrites(0).valid.expect(false.B)
         dut.io.debug.get(0).expect(0x12345678L.U)
+        // A partial LL write must never supply a full row to a consumer.
+        val row = dut.io.committedRows(0)
+        row.valid.expect(false.B)
+        dut.io.pipe_writes(0).valid.poke(true.B)
+        dut.io.pipe_writes(0).bits.data.poke(0x76543210L.U)
+        dut.clock.step()
+        dut.io.pipe_writes(0).valid.poke(false.B)
+        row.valid.expect(true.B)
+        row.bits.eg.expect(0.U)
+        row.bits.data.expect(0x76543210L.U)
+        dut.io.pipe_writes(0).valid.poke(true.B)
+        dut.io.pipe_writes(0).bits.mask.poke(0xff.U)
+        row.valid.expect(false.B) // Same-row write invalidates before its edge.
+        dut.clock.step()
+        dut.io.pipe_writes(0).valid.poke(false.B)
+        row.valid.expect(false.B)
       }
   }
 

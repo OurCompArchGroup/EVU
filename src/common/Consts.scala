@@ -15,7 +15,6 @@ object OPIFunct6 extends ChiselEnum {
   val and, or, xor, rgather = Value
   val _ = Value
   val slideup, slidedown = Value
-  def rgatherei16 = slideup
 
   val adc = Value
   val madc, sbc, msbc = Value
@@ -27,7 +26,6 @@ object OPIFunct6 extends ChiselEnum {
   val sll = Value
   val _ = Value
   val smul = Value
-  def mvnrr = smul
   val srl, sra, ssrl, ssra, nsrl, nsra, nclipu, nclip = Value
   val wredsumu, wredsum = Value
   val _, _, _ = Value

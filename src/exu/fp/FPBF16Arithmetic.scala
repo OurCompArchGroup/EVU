@@ -43,6 +43,4 @@ class FPBF16Arithmetic(implicit p: Parameters) extends PipelinedFunctionalUnit(F
   io.set_fflags.bits := core.io.out.bits.flags
   io.set_vxsat := false.B
   io.stall := false.B
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

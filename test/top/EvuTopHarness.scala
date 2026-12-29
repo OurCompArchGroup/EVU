@@ -31,7 +31,7 @@ class EvuTopHarnessImp(outer: EvuTopHarness)(implicit p: Parameters) extends Laz
   val (bus, edge) = outer.sink.in.head
   val io = IO(new Bundle {
     val dispatch   = Flipped(Decoupled(new EvuDispatchRequest(outer.ep)))
-    val completion = Decoupled(new EvuCompletion(outer.ep))
+    val completion = Decoupled(new EvuClientResult(outer.ep, cpuOwnedPc = false))
     val flush      = Input(Bool())
     val a          = Decoupled(new TLBundleA(edge.bundle))
     val d          = Flipped(Decoupled(new TLBundleD(edge.bundle)))

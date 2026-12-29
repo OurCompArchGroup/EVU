@@ -32,7 +32,6 @@ class VectorMemMacroOp(implicit p: Parameters) extends CoreBundle()(p) with HasV
   val elem_size = UInt(2.W)
   val whole_reg = Bool()
   val store = Bool()
-  val fast_sg = Bool()
 
   def indexed = !mop.isOneOf(mopUnit, mopStrided)
   def seg_nf = Mux(whole_reg, 0.U, nf)
@@ -54,7 +53,6 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   val vat = UInt(vParams.vatSz.W)
   val rm = UInt(3.W)
   val emul = UInt(2.W)
-  val fast_sg = Bool()
   val debug_id = UInt(debugIdSz.W)
   val mop = UInt(2.W) // stored separately from bits since dispatch may need to set this
   val scalarVrfSource = Bool()
@@ -71,6 +69,7 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   def seg_nf = Mux(wr, 0.U, nf)
   def wr_nf = Mux(wr, nf, 0.U)
   def vmu = opcode.isOneOf(opcLoad, opcStore)
+  def firstMemoryEgOnly: Bool = (vconfig.vl << bits(13, 12)) <= dLenB.U
   def rs1 = bits(19,15)
   def rs2 = bits(24,20)
   def rd  = bits(11,7)
@@ -90,6 +89,17 @@ class VectorIssueInst(implicit p: Parameters) extends CoreBundle()(p) with HasVe
 }
 
 class BackendIssueInst(implicit p: Parameters) extends VectorIssueInst()(p) {
+  // An EG is a VRF row, independent of the number of cache lines touched.
+  // A short VL alone says nothing about a gather, slide or PACK source.
+  def firstEgOnly: Bool = {
+    val linear = funct3 === OPFVV || (funct3 === OPIVV &&
+      opif6 =/= OPIFunct6.rgather &&
+      !xiangshan.evu.EvuBlock.pack(funct3, funct6))
+    val shortVector = opcode === opcVector && vstart === 0.U && vm && !reduction &&
+      !wide_vd && !wide_vs2 && !renvm && !rs1_is_rs2 && sew === 2.U &&
+      vconfig.vl <= (dLen / 32).U && (linear || xiangshan.evu.EvuNative.usesDescriptor(funct3))
+    Mux(vmu, firstMemoryEgOnly, shortVector)
+  }
   def extendsSource2: Bool = isOpm && opmf6 === OPMFunct6.xunary0 && rs1(4, 1) === 3.U
   def registerEmul(wide: Bool, narrow: Bool = false.B): UInt = {
     // A fractional LMUL still fits in one register after doubling. For
@@ -107,7 +117,6 @@ class BackendIssueInst(implicit p: Parameters) extends VectorIssueInst()(p) {
   val reads_vs1_mask = Bool() // vs1 read as mask
   val reads_vs2_mask = Bool() // vs2 read as mask
   val rs1_is_rs2 = Bool()
-  val nf_log2 = UInt(2.W)
 
   val renv1 = Bool()
   val renv2 = Bool()
@@ -153,13 +162,6 @@ class ByteMaskedVectorWrite(writeBits: Int)(implicit p: Parameters) extends Core
 /** A buffered write remains a dependency until its physical 1RW bank commits it. */
 class VectorWriteHazard(implicit p: Parameters) extends PipeHazard {
   val mask = UInt(dLen.W)
-}
-
-class ScalarWrite extends Bundle {
-  val data = UInt(64.W)
-  val fp = Bool()
-  val size = UInt(2.W)
-  val rd = UInt(5.W)
 }
 
 class VectorReadReq(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
@@ -293,7 +295,6 @@ class BlockPackResultToken(packedBits: Int, egBits: Int) extends Bundle {
 }
 
 class StoreDataMicroOp(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
-  val use_stmask = Bool()
   val elem_size = UInt(2.W)
   val eidx = UInt(log2Ceil(maxVLMax).W)
   val eidx_mask = UInt(mLenB.W)
@@ -304,7 +305,6 @@ class StoreDataMicroOp(implicit p: Parameters) extends CoreBundle()(p) with HasV
 
 class LoadRespMicroOp(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val eidx_wmask = UInt(dLenB.W)
-  val use_rmask = Bool()
   val wvd_eg = UInt(log2Ceil(egsTotal).W)
   val elem_size = UInt(2.W)
   val eidx = UInt(log2Ceil(maxVLMax).W)
@@ -315,12 +315,8 @@ class LoadRespMicroOp(implicit p: Parameters) extends CoreBundle()(p) with HasVe
 
 class SpecialMicroOp(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val slide = Bool()
-  val renv2 = Bool()
-  val renvm = Bool()
   val eidx = UInt(log2Ceil(maxVLMax).W)
   val rvs2_eew = UInt(2.W)
-  val sew = UInt(2.W)
-  val vmu = Bool()
   val vl = UInt((1+log2Ceil(maxVLMax)).W)
   val tail = Bool()
 }
@@ -419,7 +415,6 @@ class EvuExecutionPerf extends Bundle {
   val sumLookahead = Vec(EvuSumLookahead.names.size, UInt(64.W))
   val vectorForwards = UInt(64.W)
   val loadForwardOperands = UInt(64.W)
-  val vectorForwardNewer = UInt(64.W)
   val fmaIssue = UInt(64.W)
   val fmaNoWork = UInt(64.W)
   val fmaOperandWait = UInt(64.W)
@@ -453,6 +448,7 @@ class SequencerHazard(implicit p: Parameters) extends CoreBundle()(p) with HasVe
 class InstructionHazard(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val vat = UInt(vParams.vatSz.W)
   val vatLap = Bool()
+  val firstOnly = Bool()
   val rintent = UInt(32.W)
   val wintent = UInt(32.W)
 }

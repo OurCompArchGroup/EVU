@@ -211,17 +211,11 @@ object FCVT_NRW  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary
 
 object SLIDEUP     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slideup)    , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
 object SLIDEDOWN   extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slidedown)  , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
-object SLIDE1UP    extends OPMInstruction    { val props = Seq(F6(OPMFunct6.slide1up)   , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
-object SLIDE1DOWN  extends OPMInstruction    { val props = Seq(F6(OPMFunct6.slide1down) , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
-object FSLIDE1UP   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fslide1up)  , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
-object FSLIDE1DOWN extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fslide1down), UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
 
 object RGATHER_VX  extends VectorInstruction    { val props = Seq(F6(OPIFunct6.rgather)    , F3(VectorConsts.OPIVX)) }
 object RGATHER_VI  extends VectorInstruction    { val props = Seq(F6(OPIFunct6.rgather)    , F3(VectorConsts.OPIVI), ZextImm5.Y) }
 object RGATHER_VV  extends VectorInstruction    { val props = Seq(F6(OPIFunct6.rgather)    , F3(VectorConsts.OPIVV), UsesGatherUnit.Y, Elementwise.Y) }
-object RGATHEREI16 extends VectorInstruction    { val props = Seq(F6(OPIFunct6.rgatherei16), F3(VectorConsts.OPIVV), UsesGatherUnit.Y, Elementwise.Y) }
 object COMPRESS    extends OPMInstruction       { val props = Seq(F6(OPMFunct6.compress)   , ReadsVS1AsMask.Y, Elementwise.Y) }
-object MVNRR       extends VectorInstruction    { val props = Seq(F6(OPIFunct6.mvnrr)      , F3(VectorConsts.OPIVI)) }
 
 
 // Zvbb instructions

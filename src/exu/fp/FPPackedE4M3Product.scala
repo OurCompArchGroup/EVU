@@ -39,6 +39,4 @@ class FPPackedE4M3Product(implicit p: Parameters) extends PipelinedFunctionalUni
   io.set_fflags.bits := product.io.out.bits.flags
   io.set_vxsat := false.B
   io.stall := false.B
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

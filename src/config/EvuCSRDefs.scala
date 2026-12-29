@@ -35,10 +35,10 @@ object EvuCSRs {
     BigInt(abiVersion) | (BigInt(7) << 16) |
       (BigInt(1) << 24) | // bit 25 is reserved after retirement of direct quantization
       (BigInt(1) << 26) | (BigInt(1) << 27) | (BigInt(1) << 28) |
-      EvuLowPrecision.entries.filter(e => e.opcode != EvuLowPrecision.packedProductOpcode || p.packedE4M3Product)
+      EvuLowPrecision.entries.filter(e => e.opcode != EvuLowPrecision.packedProductOpcode || p.profile.hasPackedProduct)
         .map(_.capabilityBit).distinct.map(bit => BigInt(1) << bit).reduce(_ | _) |
       (if (EvuBlock.supported(p)) BigInt(1) << 30 else BigInt(0)) |
-      (if (p.matrixOperandFormats) (BigInt(1) << 36) | (BigInt(1) << 39) else BigInt(0))
+      (if (p.profile.hasMatrixOps) (BigInt(1) << 36) | (BigInt(1) << 39) | (BigInt(1) << 40) else BigInt(0))
 }
 
 /** Shared by scalar VL writeback and the authoritative retired CSR update. */

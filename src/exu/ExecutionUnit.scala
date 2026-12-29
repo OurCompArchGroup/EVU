@@ -8,36 +8,33 @@ import freechips.rocketchip.util._
 import freechips.rocketchip.tile._
 import xiangshan.evu.common._
 
-class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryIntWiden: Boolean = false)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
+class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   override def desiredName = s"ExecutionUnit$desc"
   val descName: String = desc
 
-  val fus = genFUs.map {
-    case IntegerPipeFactory if primaryIntWiden => Module(new IntegerPipe(primaryWiden = true))
-    case gen => Module(gen.generate(p))
-  }
-  val intWiden = fus.collectFirst { case f: IntegerPipe if f.widenSource.nonEmpty =>
+  val fus = genFUs.map(gen => Module(gen.generate(p)))
+  val intWiden = fus.collectFirst { case f: IntegerPipe =>
     val source = IO(Input(new IntegerWidenSource(dLen)))
-    f.widenSource.get := source
+    f.widenSource := source
     source
   }
   val nFUs = fus.size
 
   val pipe_fus: Seq[(PipelinedFunctionalUnit, Int)] = fus.zipWithIndex.collect { case (f: PipelinedFunctionalUnit, i: Int) => (f, i) }
   val iter_fus: Seq[(IterativeFunctionalUnit, Int)] = fus.zipWithIndex.collect { case (f: IterativeFunctionalUnit, i: Int) => (f, i) }
-  private val waitingDivs = fus.collect { case f: FPDivSqrt => f.waitingHazard }.flatten
+  private val waitingDivs = fus.collect { case f: FPDivSqrt => f.waitingHazard }
 
   val maxPipeDepth = (pipe_fus.map(_._1.depth) :+ 0).max
-  val packProducer = fus.collectFirst { case f: FPFMAPipe if f.blockPort => f }
+  val packProducer = fus.collectFirst { case f: FPFMAPipe => f }
   val packConsumer = fus.collectFirst { case f: FPConversionPipe if f.packInput.nonEmpty => f }
-  val packOut = packProducer.map(f => IO(Output(chiselTypeOf(f.toPack.get))))
-  val packBack = packProducer.map(f => IO(Input(chiselTypeOf(f.fromPack.get))))
+  val packOut = packProducer.map(f => IO(Output(chiselTypeOf(f.toPack))))
+  val packBack = packProducer.map(f => IO(Input(chiselTypeOf(f.fromPack))))
   val pipePackSlots = packProducer.map(_ => IO(Output(Vec(maxPipeDepth, Valid(UInt(3.W))))))
-  val pipeAmaxQuarters = Option.when(dLen == 512 && vParams.fp32MinMaxTree && genFUs.contains(FPCmpFactory))(
+  val pipeAmaxQuarters = Option.when(dLen == 512 && genFUs.contains(FPCmpFactory))(
     IO(Output(Vec(maxPipeDepth, Valid(UInt(2.W))))))
   val packIn = packConsumer.map(f => IO(Input(chiselTypeOf(f.packInput.get))))
   val packedOut = packConsumer.map(f => IO(Output(chiselTypeOf(f.packResult.get))))
-  packProducer.foreach { f => packOut.get := f.toPack.get; f.fromPack.get := packBack.get }
+  packProducer.foreach { f => packOut.get := f.toPack; f.fromPack := packBack.get }
   packConsumer.foreach { f => f.packInput.get := packIn.get; packedOut.get := f.packResult.get }
 
   val io = IO(new Bundle {
@@ -45,15 +42,11 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
     val iter_hazards = Output(Vec(iter_fus.size + waitingDivs.size, Valid(new PipeHazard)))
     val iter_write = Decoupled(new VectorWrite(dLen))
     val iterWriteVat = Output(UInt(vParams.vatSz.W))
-    val iterWriteForwardable = Output(Bool())
     val pipe_write = Output(Valid(new VectorWrite(dLen)))
-    val pipeWriteVat = Output(UInt(vParams.vatSz.W))
-    val pipeWriteForwardable = Output(Bool())
     val acc_write = Output(Valid(new VectorWrite(dLen)))
     val acc_write_slot = Output(UInt(2.W))
     val accWriteVat = Output(UInt(vParams.vatSz.W))
     val completed = Output(Valid(UInt(vParams.vatSz.W)))
-    val scalar_write = Decoupled(new ScalarWrite)
 
     val pipe_hazards = Output(Vec(maxPipeDepth, Valid(new PipeHazard)))
 
@@ -73,13 +66,10 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
   val pipe_write = WireInit(false.B)
 
   io.pipe_write.valid := false.B
-  io.pipeWriteVat := 0.U
-  io.pipeWriteForwardable := false.B
   io.pipe_write.bits := DontCare
   io.iter_write.valid := false.B
   io.iter_write.bits := DontCare
   io.iterWriteVat := 0.U
-  io.iterWriteForwardable := false.B
   io.acc_write.valid := false.B
   io.acc_write.bits := DontCare
   io.acc_write_slot := 0.U
@@ -100,9 +90,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
     })
   }
 
-  val scalar_write_arb = Module(new Arbiter(new ScalarWrite, fus.size))
-  scalar_write_arb.io.in.zip(fus.map(_.io.scalar_write)).foreach { case (l, r) => l <> r }
-  io.scalar_write <> scalar_write_arb.io.out
 
   if (pipe_fus.size > 0) {
     val pipe_valids    = Seq.fill(maxPipeDepth)(RegInit(false.B))
@@ -155,14 +142,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
       val tail = Mux1H(write_pipe_sel, pipe_bits.map(_.tail))
       val vat = Mux1H(write_pipe_sel, pipe_bits.map(_.vat))
       val selected_write = Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.bits))
-      io.pipeWriteVat := vat
-      io.pipeWriteForwardable := !acc && Mux1H(write_pipe_sel, pipe_bits.map(op =>
-        op.vm && !op.use_wmask && op.eidx_mask.andR))
-      if (vParams.shortResultForwarding) {
-        io.pipeWriteForwardable := (!acc || tail) && Mux1H(write_pipe_sel,
-          pipe_bits.map(op => op.vm && !op.use_wmask)) &&
-          Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.bits.mask.orR))
-      }
       io.pipe_write.valid := Mux1H(write_fu_sel, pipe_fus.map(_._1.io.write.valid)) && (!acc || tail)
       io.pipe_write.bits := selected_write
       io.acc_write.valid := acc && !tail
@@ -188,12 +167,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
       }
     }
 
-    // Compress instructions need special handling
-    pipe_fus.map(_._1).collect { case f: PermuteUnit if !f.evuOnly => f }.foreach { fu =>
-      when (fu.io.pipe(0).valid) {
-        io.pipe_hazards(0).bits.eg := fu.io.write.bits.eg
-      }
-    }
   }
 
   if (iter_fus.size > 0) {
@@ -209,12 +182,6 @@ class ExecutionUnit(genFUs: Seq[FunctionalUnitFactory], desc: String, primaryInt
     io.iter_write.bits.mask := iter_write_arb.io.out.bits.mask
     io.iter_write.bits.data := iter_write_arb.io.out.bits.data
     io.iterWriteVat := VecInit(iter_fus.map(_._1.io.hazard.bits.vat))(iter_write_arb.io.chosen)
-    io.iterWriteForwardable := !VecInit(iter_fus.map(_._1.io.acc))(iter_write_arb.io.chosen) &&
-      iter_write_arb.io.out.bits.mask.andR
-    if (vParams.shortResultForwarding) {
-      io.iterWriteForwardable := (!VecInit(iter_fus.map(_._1.io.acc))(iter_write_arb.io.chosen) ||
-        VecInit(iter_fus.map(_._1.io.tail))(iter_write_arb.io.chosen)) && iter_write_arb.io.out.bits.mask.orR
-    }
     when (!pipe_write) {
       io.acc_write.valid := iter_write_arb.io.out.valid && acc
       io.acc_write.bits.eg   := Mux1H(iter_write_arb.io.in.map(_.fire), iter_fus.map(_._1.io.write.bits.eg))

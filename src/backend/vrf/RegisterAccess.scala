@@ -7,17 +7,13 @@ import freechips.rocketchip.tile.{CoreModule}
 import freechips.rocketchip.util._
 import xiangshan.evu.common._
 
-class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
-    executionClasses: Seq[Int] = Seq.empty, shortIntegerContexts: Set[Int] = Set.empty,
-    unusedOperands: Set[(Int, Int)] = Set.empty, writePorts: Seq[VrfWritePort] = Seq.empty)(implicit p: Parameters)
+class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int,
+    executionClasses: Seq[Int], shortIntegerContexts: Set[Int],
+    unusedOperands: Set[(Int, Int)], writePorts: Seq[VrfWritePort])(implicit p: Parameters)
     extends CoreModule()(p) with HasVectorParams {
   val io = IO(new Bundle {
-    val vls = new Bundle {
-      val rvm = Flipped(new VectorReadIO)
-    }
     val vss = new Bundle {
       val rvd = Flipped(new VectorReadIO)
-      val rvm = Flipped(new VectorReadIO)
       val e0Read = Input(Bool())
       val bypass = Input(Bool())
     }
@@ -33,7 +29,6 @@ class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
     })
     val vps = Vec(reductionContexts, new Bundle {
       val rvs2 = Flipped(new VectorReadIO)
-      val rvm = Flipped(new VectorReadIO)
       val e0Read = Input(Bool())
     })
 
@@ -43,7 +38,6 @@ class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
     val loadOwner = Input(UInt(vParams.vatSz.W))
     val iterOwners = Input(Vec(exSeqs, UInt(vParams.vatSz.W)))
     val pendingWrites = Output(Vec(vParams.vrfBanking, Valid(new VectorWriteHazard)))
-    val pendingLoads = Output(Vec(vParams.vrfBanking, Valid(new VectorForwardResult)))
     val committedRows = Output(Vec(vParams.vrfBanking, Valid(new CommittedRow)))
     val writeInvalidations = Output(Vec(vParams.vrfBanking, Valid(UInt(log2Ceil(egsTotal).W))))
     val debug = Option.when(vParams.debugVrf)(Output(Vec(egsTotal, UInt(dLen.W))))
@@ -53,30 +47,27 @@ class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
   })
 
   // The execute path has a logical 3R1W operand shape.  RegisterFile maps
-  // these logical requests onto the Ara-style 1RW banks when enabled.
+  // these logical requests onto the Ara-style 1RW banks.
   //  read0 arbitrates between <- [vxs-rs1], special sequencers
   //  read1 arbitrates between <- [vxs-rs2]
   //  read2 arbitrates between <- [vxs-rs3], vss-vrd
 
-  // Mask read arbitrates between <- [vxs], vls, vss, vps
+  // Only execute contexts consume the instruction mask.
 
-  require(executionClasses.isEmpty || executionClasses.size == exSeqs)
-  private val exClasses = if (executionClasses.isEmpty) Seq.fill(exSeqs)(EvuReadClass.other) else executionClasses
+  require(executionClasses.size == exSeqs)
   // Must follow RegisterFile's data-group order, then its mask-group order.
   private val readClasses = {
     import EvuReadClass.{other, store}
-    exClasses ++ Seq.fill(reductionContexts)(other) ++ exClasses ++ exClasses ++ Seq(store) ++
-      exClasses ++ Seq(other, store) ++ Seq.fill(reductionContexts)(other)
+    executionClasses ++ Seq.fill(reductionContexts)(other) ++ executionClasses ++ executionClasses ++ Seq(store) ++ executionClasses
   }
   val vrf = Module(new RegisterFile(
     reads = Seq(reductionContexts + exSeqs, exSeqs, 1 + exSeqs),
-    maskReads = Seq(2 + reductionContexts + exSeqs),
+    maskReads = Seq(exSeqs),
     pipeWrites = exSeqs,
     writePorts = writePorts,
     llWrites = exSeqs + 2, // load + reset
     maxDepth = maxExuDepth,
     prefetchPorts = (0 until exSeqs).flatMap(i => (0 until 3).map(group => (group, i))),
-    trackWrites = true,
     scalarPorts = ((0 until exSeqs).flatMap(i => (0 until 3).map(group => (group, i))) :+ (2, exSeqs)) ++
       (0 until reductionContexts).map(i => (0, exSeqs + i)),
     readClasses = readClasses,
@@ -89,17 +80,16 @@ class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
   io.perf := vrf.io.perf
   io.writeProbe.foreach(_.zip(vrf.io.writeProbe.get).foreach { case (out, grant) => out := grant && !resetting })
   io.rs1Events.foreach(_.zip(vrf.io.rs1Events.get.take(exSeqs)).foreach { case (out, event) => out := event })
-  io.pendingWrites := vrf.io.pendingWrites.get
-  io.pendingLoads := vrf.io.pendingLoads.get
-  io.committedRows := vrf.io.committedRows.get
+  io.pendingWrites := vrf.io.pendingWrites
+  io.committedRows := vrf.io.committedRows
   io.writeInvalidations := vrf.io.writeInvalidations
-  vrf.io.llOwners.get(0).valid := false.B
-  vrf.io.llOwners.get(0).bits := 0.U
-  vrf.io.llOwners.get(1).valid := true.B
-  vrf.io.llOwners.get(1).bits := io.loadOwner
+  vrf.io.llOwners(0).valid := false.B
+  vrf.io.llOwners(0).bits := 0.U
+  vrf.io.llOwners(1).valid := true.B
+  vrf.io.llOwners(1).bits := io.loadOwner
   for (i <- 0 until exSeqs) {
-    vrf.io.llOwners.get(2 + i).valid := true.B
-    vrf.io.llOwners.get(2 + i).bits := io.iterOwners(i)
+    vrf.io.llOwners(2 + i).valid := true.B
+    vrf.io.llOwners(2 + i).bits := io.iterOwners(i)
   }
   for (i <- 0 until exSeqs; port <- 0 until 3) {
     vrf.io.prefetch(i * 3 + port) := io.vxs(i).prefetch(port)
@@ -148,25 +138,18 @@ class RegisterAccess(exSeqs: Int, maxExuDepth: Int, reductionContexts: Int = 1,
 
   for (i <- 0 until reductionContexts) {
     vrf.io.read(0)(exSeqs + i) <> io.vps(i).rvs2
-    vrf.io.mask_read(0)(exSeqs + 2 + i) <> io.vps(i).rvm
   }
   vrf.io.read(2)(exSeqs) <> io.vss.rvd
-
-  vrf.io.mask_read(0)(exSeqs)   <> io.vls.rvm
-  vrf.io.mask_read(0)(exSeqs+1) <> io.vss.rvm
 
   when (resetting) {
     vrf.io.read.foreach(_.foreach(_.req.valid := false.B))
     vrf.io.mask_read.foreach(_.foreach(_.req.valid := false.B))
-    io.vls.rvm.req.ready := false.B
     io.vss.rvd.req.ready := false.B
-    io.vss.rvm.req.ready := false.B
     io.vxs.foreach(_.rvs1.req.ready := false.B)
     io.vxs.foreach(_.rvs2.req.ready := false.B)
     io.vxs.foreach(_.rvd.req.ready := false.B)
     io.vxs.foreach(_.rvm.req.ready := false.B)
     io.vps.foreach(_.rvs2.req.ready := false.B)
-    io.vps.foreach(_.rvm.req.ready := false.B)
     io.load_write.ready := false.B
     io.iter_writes.foreach(_.ready := false.B)
     io.vxs.foreach(_.pipe_write_req.available := false.B)

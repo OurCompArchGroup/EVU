@@ -1,37 +1,37 @@
 package xiangshan.evu.area
 
-import xiangshan.evu.{EvuParams, EvuSaturnParams}
+import xiangshan.evu.{EvuParams, EvuProfile}
 import xiangshan.evu.common.VectorParams
 
 /** Shared export configuration matching EvuTop's unified-command backend. */
 object EvuSynthesisConfig {
-  val revision = "shared_lowp_cvt_v1"
+  val revision = "evu_issue_paths_v3"
 
-  // Match PackedE4M3ExternalVectorMatrixConfig when explicitly selected.
-  def parameters(packed: Boolean): EvuParams = EvuParams(enable = true, enableDifftest = false,
-    matrixOperandFormats = packed, packedE4M3Product = packed)
+  def parseProfile(args: List[String]): (EvuParams, List[String]) = {
+    val (flags, rest) = args.partition(Set("--matrix", "--packed"))
+    val profile = flags match {
+      case Nil => EvuProfile.Base
+      case List("--matrix") => EvuProfile.Matrix
+      case List("--packed") => EvuProfile.Packed
+      case _ => throw new IllegalArgumentException("Select one EVU profile")
+    }
+    (EvuParams(enable = true, profile = profile), rest)
+  }
 
-  def vectorParams(ep: EvuParams): VectorParams = EvuSaturnParams.vectorParams(
-    ep,
-    unifiedCommands = true,
-    debugVrf = false,
-    diagnosticCounters = false
-  )
-
-  def manifest(ep: EvuParams, vp: VectorParams): ujson.Obj = ujson.Obj(
-    "export_revision" -> revision,
-    "vlen_bits" -> ep.vlenBits, "dlen_bits" -> ep.dlenBits, "mlen_bits" -> ep.mlenBits,
-    "lanes" -> ep.lanes, "elen_bits" -> 32, "vat_bits" -> vp.vatSz,
-    "command_depth" -> ep.commandDepth, "external_command_tags" -> vp.externalCommandTags,
-    "split_fp_issue" -> ep.splitFpIssue,
-    "segmented_imul" -> vp.useSegmentedIMul, "segmented_fma" -> vp.useSegmentedFPFMA,
-    "parallel_fp32_div" -> vp.parallelFp32Div, "fp32_minmax_tree" -> vp.fp32MinMaxTree,
-    "single_group_minmax" -> vp.singleGroupMinMax, "slide_prefetch" -> vp.slidePrefetch,
-    "matrix_operand_formats" -> vp.matrixOperandFormats,
-    "packed_e4m3_product" -> vp.packedE4M3Product,
-    "fp32_div_two_bits_per_cycle" -> vp.parallelFp32Div,
-    "forwarding_profile" -> (if (vp.extendedResultForwarding && ep.splitFpIssue) "compact" else if (vp.extendedResultForwarding) "full" else "base"),
-    "short_result_forwarding" -> vp.shortResultForwarding,
-    "difftest" -> false, "debug_vrf" -> false, "diagnostic_counters" -> false,
-    "added_wrapper_registers" -> false, "vrf_included" -> false)
+  def manifest(vp: VectorParams): ujson.Obj = {
+    val ep = vp.evu
+    ujson.Obj(
+      "export_revision" -> revision,
+      "profile" -> ep.profile.toString,
+      "vlen_bits" -> ep.vlenBits, "dlen_bits" -> ep.dlenBits, "mlen_bits" -> ep.mlenBits,
+      "lanes" -> ep.lanes, "elen_bits" -> 32, "vat_bits" -> vp.vatSz,
+      "command_depth" -> ep.commandDepth, "issue_depth" -> ep.issueDepth,
+      "issue_paths" -> ujson.Arr.from(vp.issuePaths.map(_.name)),
+      "matrix_operand_formats" -> ep.profile.hasMatrixOps,
+      "packed_e4m3_product" -> ep.profile.hasPackedProduct,
+      "fp32_div_lanes" -> ep.dlenBits / 32,
+      "forwarding_profile" -> "committed_rows",
+      "difftest" -> false, "debug_vrf" -> false, "diagnostic_counters" -> false,
+      "added_wrapper_registers" -> false, "vrf_included" -> false)
+  }
 }

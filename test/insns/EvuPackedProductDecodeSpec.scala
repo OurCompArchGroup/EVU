@@ -20,7 +20,7 @@ private class PackedProductDecodeProbe extends Module {
   })
   def matches(i: VectorInstruction): Bool =
     i.lookup(F6) === io.f6 && i.lookup(F3) === VectorConsts.OPIVV && i.lookup(SEW) === io.sew
-  io.shift := ShiftPipeFactory.wideNarrowInsns.map(matches).reduce(_ || _)
+  io.shift := ShiftPipeFactory.insns.map(matches).reduce(_ || _)
   io.product := FPPackedE4M3ProductFactory.insns.map(matches).reduce(_ || _)
   io.lowp := EvuLowPrecision.backend(VectorConsts.OPIVV, io.f6, 4.U)
   io.src := Mux(io.lowp, EvuLowPrecision.sourceEew(io.f6, 4.U), io.sew)
@@ -29,12 +29,15 @@ private class PackedProductDecodeProbe extends Module {
 }
 
 class EvuPackedProductDecodeSpec extends AnyFlatSpec with ChiselScalatestTester {
-  it should "keep narrow WSLL independent of the packed product's register widths" in {
+  it should "exclude WSLL and keep active VV shifts separate from the packed product" in {
     test(new PackedProductDecodeProbe) { d =>
       d.io.f6.poke(OPIFunct6.wsll.litValue.U)
       for (sew <- 0 to 1) {
         d.io.sew.poke(sew.U)
+        d.io.shift.expect(false.B)
+        d.io.f6.poke(OPIFunct6.sll.litValue.U)
         d.io.shift.expect(true.B)
+        d.io.f6.poke(OPIFunct6.wsll.litValue.U)
         d.io.product.expect(false.B)
         d.io.lowp.expect(false.B)
         d.io.src.expect(sew.U)

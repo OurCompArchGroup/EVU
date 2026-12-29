@@ -5,13 +5,12 @@ import circt.stage.ChiselStage
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import org.chipsalliance.cde.config.Parameters
-import xiangshan.evu.EvuParams
 import xiangshan.evu.adapter.EvuVectorParameters
-import xiangshan.evu.common.{LowpPath, VectorParams, VXSequencerParams}
+import xiangshan.evu.common.{LowpPath, VectorParams, VXIssuePathParams}
 import xiangshan.evu.exu._
 
 /** Two real EXUs with the same PACK data connection as VectorBackend. No added state. */
-class ExecutionUnitPackPair(fmaParams: VXSequencerParams, cvtParams: VXSequencerParams)
+class ExecutionUnitPackPair(fmaParams: VXIssuePathParams, cvtParams: VXIssuePathParams)
     (implicit p: Parameters) extends Module {
   val fma = Module(new ExecutionUnit(fmaParams.fus, fmaParams.name))
   val cvt = Module(new ExecutionUnit(cvtParams.fus, cvtParams.name))
@@ -29,16 +28,7 @@ class ExecutionUnitPackPair(fmaParams: VXSequencerParams, cvtParams: VXSequencer
 
 /** Export production EXU boundaries and an optional connected FMA/CVT measurement. */
 object EvuExuMain {
-  def vectorParams(ep: EvuParams): VectorParams = EvuSynthesisConfig.vectorParams(ep)
-  private val includedGroups = Seq("int", "fp_fma", "fp_cmp", "fp_exp", "fp_div", "fp_conv") ++ LowpPath.names
   private val pairName = "ExecutionUnitPackPair"
-
-  def targets(vp: VectorParams): Seq[VXSequencerParams] = {
-    val production = vp.issStructure.generate(vp).flatMap(_.seqs)
-    require(production.map(_.name).toSet == includedGroups.toSet,
-      "Review changed production ExecutionUnit configuration")
-    includedGroups.map(name => production.find(_.name == name).get)
-  }
 
   private def write(path: Path, text: String): Unit =
     Files.write(path, text.getBytes(StandardCharsets.UTF_8))
@@ -47,20 +37,18 @@ object EvuExuMain {
     var target = "build/evu-exu/rtl"
     var selection = "all"
     var listOnly = false
-    var packed = false
-    var remaining = args.toList
+    val (ep, options) = EvuSynthesisConfig.parseProfile(args.toList)
+    var remaining = options
     while (remaining.nonEmpty) {
       remaining match {
-        case "--packed" :: tail => packed = true; remaining = tail
         case "--target-dir" :: value :: tail => target = value; remaining = tail
         case "--exu" :: value :: tail        => selection = value; remaining = tail
         case "--list" :: tail                => listOnly = true; remaining = tail
         case _ => throw new IllegalArgumentException(s"Unknown or incomplete ExecutionUnit export option: ${remaining.head}")
       }
     }
-    val ep = EvuSynthesisConfig.parameters(packed)
-    val vp = vectorParams(ep)
-    val all = targets(vp)
+    val vp = VectorParams(ep)
+    val all = vp.issuePaths
     if (listOnly) { all.foreach(s => println(s"ExecutionUnit${s.name}")); return }
     val pairOnly = selection == pairName
     val chosen = if (selection == "all") all else all.filter(s => s"ExecutionUnit${s.name}" == selection)
@@ -69,11 +57,11 @@ object EvuExuMain {
     val names = if (pairOnly) Seq(pairName) else chosen.map(s => s"ExecutionUnit${s.name}")
     names.foreach(name => require(!Files.exists(output.resolve(name)), s"Refusing to overwrite $name"))
     implicit val p: Parameters = EvuVectorParameters(
-      EvuAreaMain.parameters, ep.vlenBits, ep.dlenBits, ep.mlenBits, vp)
+      EvuAreaMain.parameters, vp)
     val opts = Array("-O=release", "--disable-all-randomization", "--strip-debug-info",
       "--lowering-options=disallowLocalVariables,disallowPortDeclSharing,locationInfoStyle=none")
     def config(name: String): ujson.Obj = {
-      val cfg = EvuSynthesisConfig.manifest(ep, vp)
+      val cfg = EvuSynthesisConfig.manifest(vp)
       cfg("top") = name
       cfg("rtl_top") = name
       cfg("execution_unit_included") = true
@@ -90,6 +78,7 @@ object EvuExuMain {
       cfg("group") = s.name
       ChiselStage.emitSystemVerilogFile({
         val unit = new ExecutionUnit(s.fus, s.name)
+        cfg("integer_widen_input") = unit.intWiden.nonEmpty
         cfg("pipeline_depth") = unit.maxPipeDepth
         cfg("fu_names") = ujson.Arr.from(unit.fus.map(_.desiredName))
         cfg("fu_pipeline_depths") = ujson.Arr.from(unit.fus.map {

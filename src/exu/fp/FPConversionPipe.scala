@@ -27,18 +27,41 @@ object FPLowpConvertFactory {
   val packLatency: Int = 1 + GenericConvert.latency()
 }
 
-case class FPLowpConvertFactory(matrixOperandFormats: Boolean) extends FPConversionFactory {
+case class FPLowpConvertFactory(includeMatrixConversions: Boolean) extends FPConversionFactory {
   def entries = EvuLowPrecision.entries.filter(e => e.isConversion && !e.isBf16Conversion)
   def coreLatency = GenericConvert.latency()
   def rtlName = "FPLowpConvertPipe"
   override def insns: Seq[VectorInstruction] = super.insns ++
-    Option.when(matrixOperandFormats)(EvuNative.convertInstruction(latency))
+    (if (includeMatrixConversions) EvuNative.convertInstructions(latency) else Nil)
 }
 
 case object FPBF16ConvertFactory extends FPConversionFactory {
   def entries = EvuLowPrecision.entries.filter(_.isBf16Conversion)
   def coreLatency = NativeBF16Convert.latency
   def rtlName = "FPBF16ConvertPipe"
+}
+
+/** One code per group, not one converter per lane. For a normal magnitude
+  * compare its significand against 1.5 (6) or 1.75 (1.75, 57344, 448).
+  * Only 1.75 * 2^-127 has a threshold below the smallest normal FP32.
+  */
+private object MxScaleCode {
+  def apply(fire: Bool, word: UInt, mode: UInt): UInt = {
+    val exp = word(30, 23)
+    val frac = word(22, 0)
+    val shift = MuxLookup(mode, 0.U(4.W))(Seq(EvuNative.mxFp4Scale.U -> 2.U,
+      EvuNative.mxE5M2Scale.U -> 15.U, EvuNative.mxE4M3Scale.U -> 8.U))
+    val carry = Mux(exp.orR,
+      frac > Mux(mode === EvuNative.mxFp4Scale.U, "h400000".U, "h600000".U),
+      frac > "h700000".U)
+    val upper = RegEnable(exp +& carry, fire)
+    val bias = RegEnable(shift, fire)
+    val zero = RegEnable(!word(30, 0).orR, fire)
+    val special = RegEnable(exp.andR, fire)
+    val code = Mux(upper <= bias, 0.U, upper - bias)
+    RegEnable(Mux(special, 255.U, Mux(zero, 127.U, Mux(code > 254.U, 254.U, code(7, 0)))),
+      RegNext(fire, false.B))
+  }
 }
 
 class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
@@ -74,8 +97,8 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     metadata.productFlags := port.bits.productFlags
     Pipe(port.valid, metadata, host.coreLatency)
   }
-  // Only the conversion slot of the descriptor family can issue to this pipe.
-  val operandCvt = hasOperandCvt.B && !packing && EvuNative.usesDescriptor(input.funct3)
+  val operandCvt = hasOperandCvt.B && !packing && EvuNative.isConvertOp(input.funct3, input.funct6)
+  val makeScale = hasOperandCvt.B && ordinary.valid && EvuNative.isScaleOp(input.funct3, input.funct6)
   val operandMode = EvuNative.operandMode(input.scalar)
   val operandDecode = EvuNative.expands(operandMode)
   val operandFP6 = operandMode(2)
@@ -90,7 +113,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val scaled = selected(_.scaled)
   val fp4 = selected(_.format == ConvertFormat.E2M1.id)
   val narrowWidths = entries.map(_.destinationBits).distinct.sorted.filterNot(_ == 32)
-  private val earlyByteEnable = !bf16 && vParams.evuCommandSubset && dLen == 512
+  private val earlyByteEnable = !bf16 && dLen == 512
   private val layout = Pipe(ordinary.valid, VecInit(narrowWidths.map(w => selected(_.destinationBits == w))), host.coreLatency - 1)
   val narrow = RegEnable(layout.bits, layout.valid)
   val format = Mux1H(hits.collect {
@@ -103,7 +126,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val payloadWidth = if (bf16) 16 else 8
   val payloads = aligned(payloadWidth)
   val nibblesIn = aligned(4)
-  val finiteFire = packing || (ordinary.valid && (operandCvt || fp4))
+  val finiteFire = packing || (ordinary.valid && !makeScale && (operandCvt || fp4))
   val finiteValid = RegNext(finiteFire, false.B)
   val finiteResult = RegNext(finiteValid, false.B)
   val results = Wire(Vec(count, UInt(32.W)))
@@ -133,7 +156,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
       core.io.factor := input.rvs1_data(7, 0)
       core.io.rm := 0.U
       if (hasOperandCvt) {
-        core.io.fire := ordinary.valid && !finiteFire
+        core.io.fire := ordinary.valid && !finiteFire && !makeScale
         core.io.src := src
         core.io.format := format
         core.io.decode := decode
@@ -202,7 +225,8 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
       val mode = EvuNative.operandMode(plan.bits.scalar)
       val length = EvuNative.operandCount(plan.bits.scalar)
       val nbytes = Mux(EvuNative.expands(mode), length << 2, Mux(mode(2), length, (length +& 1.U) >> 1))
-      Mux(descriptor, VecInit.tabulate(dLenB)(i => i.U < nbytes).asUInt, ordinaryMask)
+      val scale = EvuNative.isScaleOp(plan.bits.funct3, plan.bits.funct6)
+      Mux(scale, 1.U, Mux(descriptor, VecInit.tabulate(dLenB)(i => i.U < nbytes).asUInt, ordinaryMask))
     } else ordinaryMask
     val savedEnable = RegEnable(enables, plan.valid)
     io.write.bits.mask := FillInterleaved(8, savedEnable)
@@ -224,11 +248,21 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     val outCount = EvuNative.operandCount(output.bits.scalar)
     val fp6 = outMode(2)
     val decode = EvuNative.expands(outMode)
-    val old = output.bits.rvd_data(63, 0).asTypeOf(Vec(16, UInt(4.W)))
-    val nibbles = VecInit((0 until 16).map(i => Mux(i.U < outCount, results(i)(3,0), old(i)))).asUInt
+    // WEM preserves every untouched byte. Only the upper half of an odd
+    // final byte needs old D; never select an unrequested operand.
+    val nibbles = VecInit.tabulate(8) { b =>
+      val oldHigh = output.bits.rvd_data(8 * b + 7, 8 * b + 4)
+      val high = Mux(outCount === (2 * b + 1).U, oldHigh, results(2 * b + 1)(3, 0))
+      Cat(high, results(2 * b)(3, 0))
+    }.asUInt
     val bytes = VecInit(results.map(_(7,0))).asUInt
     val nbytes = Mux(decode, outCount << 2, Mux(fp6, outCount, (outCount +& 1.U) >> 1))
-    when(EvuNative.usesDescriptor(output.bits.funct3)) {
+    val scaleCode = MxScaleCode(makeScale, input.rvs2_data(31, 0), EvuNative.mode(input.scalar))
+    when(EvuNative.isScaleOp(output.bits.funct3, output.bits.funct6)) {
+      io.write.bits.data := scaleCode
+      if (!earlyByteEnable) io.write.bits.mask := "hff".U
+      io.set_fflags.bits := 0.U
+    }.elsewhen(EvuNative.isConvertOp(output.bits.funct3, output.bits.funct6)) {
       io.write.bits.data := Mux(decode, results.asUInt, Mux(fp6, bytes, nibbles))
       if (!earlyByteEnable) io.write.bits.mask := FillInterleaved(8, VecInit((0 until dLenB).map(i => i.U < nbytes)).asUInt)
       io.set_fflags.bits := (0 until 16).map(i => Mux(i.U < outCount, flags(i), 0.U)).reduce(_ | _)
@@ -244,6 +278,4 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     result.bits.slot := metadata.bits.slot
     result.bits.fflags := metadata.bits.productFlags | flags.reduce(_ | _)
   }
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

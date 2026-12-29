@@ -232,9 +232,9 @@ class IntegerWidenSource(dataBits: Int) extends Bundle {
   }
 }
 
-class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
+class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
   val supported_insns = IntegerPipeFactory.insns
-  val widenSource = Option.when(primaryWiden)(IO(Input(new IntegerWidenSource(dLen))))
+  val widenSource = IO(Input(new IntegerWidenSource(dLen)))
 
   val rvs1_eew = io.pipe(0).bits.rvs1_eew
   val rvs2_eew = io.pipe(0).bits.rvs2_eew
@@ -248,11 +248,10 @@ class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends
   )).decode(io.iss.op)
 
   val ctrl = RegEnable(iss_ctrl, io.iss.valid)
-  private val evuOnly = vParams.evuCommandSubset
   // EVU has no RSUB, averaging, carry-in, merge or mask-producing ALU
   // command. MAX and REDMAX still need Swap12 on the compare path only.
   // Adder controls are don't-cares for MIN/MAX and extensions.
-  if (evuOnly) when(io.iss.valid) {
+  when(io.iss.valid) {
     assert(!iss_ctrl.bool(WritesAsMask) && !iss_ctrl.bool(UsesMerge))
     when(!iss_ctrl.bool(UsesMinMax) && !iss_ctrl.bool(UsesNarrowingSext)) {
       assert(!iss_ctrl.bool(Swap12) && !iss_ctrl.bool(Averaging) && !iss_ctrl.bool(CarryIn))
@@ -265,25 +264,18 @@ class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends
 
   io.stall := false.B
 
-  val carry_in = ctrl.bool(CarryIn) && (!io.pipe(0).bits.vm || ctrl.bool(AlwaysCarryIn))
-
   val rvs1_bytes = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(dLenB, UInt(8.W)))
   val rvs2_bytes = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(dLenB, UInt(8.W)))
 
   val in1_bytes = Mux(ctrl.bool(Swap12), rvs2_bytes, rvs1_bytes)
   val in2_bytes = Mux(ctrl.bool(Swap12), rvs1_bytes, rvs2_bytes)
 
-  private val expansion = widenSource.getOrElse {
-    val local = Wire(new IntegerWidenSource(dLen))
-    local.from(io.iss.op)
-    local
-  }
   // Match pipe(0)'s unconditional sample. No grant in the half-row select
   // or register enable. Narrowing extensions still use the original pipe data.
-  val narrow_vs1 = RegNext(narrow2_expand(expansion.vs1.asTypeOf(rvs1_bytes),
-    expansion.eew1, expansion.upper, expansion.signed))
-  val narrow_vs2 = RegNext(narrow2_expand(expansion.vs2.asTypeOf(rvs2_bytes),
-    expansion.eew2, expansion.upper, expansion.signed))
+  val narrow_vs1 = RegNext(narrow2_expand(widenSource.vs1.asTypeOf(rvs1_bytes),
+    widenSource.eew1, widenSource.upper, widenSource.signed))
+  val narrow_vs2 = RegNext(narrow2_expand(widenSource.vs2.asTypeOf(rvs2_bytes),
+    widenSource.eew2, widenSource.upper, widenSource.signed))
 
   val add_mask_carry = VecInit.tabulate(3)({ eew =>
     VecInit((0 until dLenB >> eew).map { i => io.pipe(0).bits.rmask(i) | 0.U((1 << eew).W) }).asUInt
@@ -291,23 +283,20 @@ class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends
   val add_carry = Wire(Vec(dLenB, UInt(1.W)))
   val add_out = Wire(Vec(dLenB, UInt(8.W)))
 
-  val merge_mask = VecInit.tabulate(3)({eew => FillInterleaved(1 << eew, io.pipe(0).bits.rmask((dLenB >> eew)-1,0))})(rvs2_eew)
-  val merge_out  = VecInit((0 until dLenB).map { i => Mux(merge_mask(i), rvs1_bytes(i), rvs2_bytes(i)) }).asUInt
-
   val carryborrow_res = VecInit.tabulate(3)({ eew =>
     Fill(1 << eew, VecInit(add_carry.grouped(1 << eew).map(_.last).toSeq).asUInt)
   })(rvs1_eew)
 
   val adder_arr = Module(new AdderArray(dLenB))
-  adder_arr.io.in1 := Mux(widen_vs1, narrow_vs1, if (evuOnly) rvs1_bytes else in1_bytes)
-  adder_arr.io.in2 := Mux(widen_vs2, narrow_vs2, if (evuOnly) rvs2_bytes else in2_bytes)
+  adder_arr.io.in1 := Mux(widen_vs1, narrow_vs1, rvs1_bytes)
+  adder_arr.io.in2 := Mux(widen_vs2, narrow_vs2, rvs2_bytes)
   adder_arr.io.incr.foreach(_ := false.B)
-  adder_arr.io.avg := !evuOnly.B && ctrl.bool(Averaging)
+  adder_arr.io.avg := false.B
   adder_arr.io.eew := vd_eew
   adder_arr.io.rm  := io.pipe(0).bits.vxrm
   adder_arr.io.mask_carry := add_mask_carry
   adder_arr.io.sub        := ctrl.bool(DoSub)
-  adder_arr.io.cmask      := !evuOnly.B && carry_in
+  adder_arr.io.cmask      := false.B
   adder_arr.io.signed     := io.pipe(0).bits.funct6(0)
   add_out   := adder_arr.io.out
   add_carry := adder_arr.io.carry
@@ -357,10 +346,7 @@ class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends
   val outs = Seq(
     (ctrl.bool(UsesNarrowingSext)        , narrowing_ext_out),
     (ctrl.bool(UsesMinMax)               , minmax_out),
-  ) ++ (if (evuOnly) Seq.empty else Seq(
-    (ctrl.bool(WritesAsMask)             , mask_out),
-    (ctrl.bool(UsesMerge)                , merge_out),
-  ))
+  )
 
   val out = Mux(outs.map(_._1).orR, Mux1H(outs), add_out.asUInt)
 
@@ -368,26 +354,16 @@ class IntegerPipe(primaryWiden: Boolean = false)(implicit p: Parameters) extends
   // both paths; never drive VRF/ACC directly from the segmented carry chain.
   val result = RegEnable(out, io.pipe(0).valid)
   val saturating = RegEnable(ctrl.bool(UsesSat), io.pipe(0).valid)
-  val writesMask = !evuOnly.B && RegEnable(ctrl.bool(WritesAsMask), io.pipe(0).valid)
   sat_arr.io.sum := result.asTypeOf(sat_arr.io.sum)
   val wb = io.pipe(1).bits
 
-  val mask_write_offset = VecInit.tabulate(3)({ eew =>
-    Cat(wb.eidx(log2Ceil(dLen)-1, dLenOffBits-eew), 0.U((dLenOffBits-eew).W))
-  })(wb.rvs1_eew)
-  val mask_write_mask = (VecInit.tabulate(3)({ eew =>
-    VecInit(wb.wmask.asBools.grouped(1 << eew).map(_.head).toSeq).asUInt
-  })(wb.rvs1_eew) << mask_write_offset)(dLen-1,0)
-
   io.write.valid     := io.pipe(1).valid
   io.write.bits.eg   := wb.wvd_eg
-  io.write.bits.mask := Mux(writesMask, mask_write_mask, FillInterleaved(8, wb.wmask))
+  io.write.bits.mask := FillInterleaved(8, wb.wmask)
   io.write.bits.data := Mux(saturating, sat_out, result)
 
   io.set_vxsat := io.pipe(1).valid && saturating && (sat_arr.io.set_vxsat & wb.wmask).orR
   io.set_fflags.valid := false.B
   io.set_fflags.bits := DontCare
 
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

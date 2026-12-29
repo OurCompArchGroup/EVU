@@ -16,7 +16,6 @@ abstract class FunctionalUnitIO(implicit p: Parameters) extends CoreBundle()(p) 
     val op = Input(new ExecuteMicroOpWithData(1))
   }
 
-  val scalar_write = Decoupled(new ScalarWrite)
   val set_vxsat = Output(Bool())
   val set_fflags = Output(Valid(UInt(5.W)))
 }

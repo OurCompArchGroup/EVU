@@ -10,7 +10,7 @@ object EvuOpClass {
   val names = Seq("mul", "addsub", "max", "exp2", "fma", "other",
     "e0_mul", "e0_addsub", "e0_max", "e0_exp2", "e0_other",
     "red_sum", "red_max", "red_other", "raw_cvt", "mx_cvt", "bf16_add", "bf16_mul",
-    "packed_e4m3_mul", "bf16_cvt", "matrix_cvt", "matrix_dot")
+    "packed_e4m3_mul", "bf16_cvt", "matrix_cvt", "matrix_dot", "mx_scale")
   val width: Int = log2Ceil(names.size)
 
   private def code(name: String): UInt = {
@@ -39,6 +39,8 @@ object EvuOpClass {
       id := code("matrix_cvt")
     }.elsewhen(EvuNative.isDotOp(op.funct3, op.funct6)) {
       id := code("matrix_dot")
+    }.elsewhen(EvuNative.isScaleOp(op.funct3, op.funct6)) {
+      id := code("mx_scale")
     }.elsewhen(EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)) {
       id := Mux(op.funct6 === EvuLowPrecision.packedProductFunct6.U, code("packed_e4m3_mul"),
         Mux(op.funct6 === EvuLowPrecision.bf16AddFunct6.U, code("bf16_add"), code("bf16_mul")))
@@ -64,7 +66,7 @@ object EvuOpClass {
     // A dot produces one FP32 accumulator, including a partial K group.
     val lanes = Mux(conversion, lowp, ordinary)
     if (sew == 2) Mux(EvuNative.isConvertOp(op.funct3, op.funct6), EvuNative.operandCount(op.scalar),
-      Mux(EvuNative.isDotOp(op.funct3, op.funct6), 1.U, lanes)) else lanes
+      Mux(EvuNative.usesDescriptor(op.funct3), 1.U, lanes)) else lanes
   }
 }
 

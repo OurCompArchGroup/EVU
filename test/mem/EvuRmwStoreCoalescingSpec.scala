@@ -10,7 +10,7 @@ import xiangshan.evu._
 
 class EvuRmwStoreHarness(ep: EvuParams) extends Module {
   val io = IO(new Bundle {
-    val client = Flipped(new EvuLineMemoryIO(ep))
+    val client = Flipped(new EvuMemoryIO(ep))
     val memory = new EvuLineMemoryIO(ep)
     val flush = Input(Bool())
     val busy = Output(Bool())
@@ -19,7 +19,7 @@ class EvuRmwStoreHarness(ep: EvuParams) extends Module {
   })
   val lines = Module(new EvuVmuLineCoalescer(ep))
   val tags = Module(new EvuMemoryTagRouter(ep))
-  val adapter = Module(new EvuHbl2LineAdapter(ep, coalescedLines = true))
+  val adapter = Module(new EvuHbl2LineAdapter(ep))
   lines.io.client <> io.client
   tags.io.client <> lines.io.memory
   adapter.io.client <> tags.io.memory
@@ -34,6 +34,139 @@ class EvuRmwStoreHarness(ep: EvuParams) extends Module {
 }
 
 class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester with Matchers {
+  it should "preserve both masked fragments at byte 60 and isolate a second-line fault" in {
+    test(new EvuRmwStoreHarness(EvuParams(enable = true))).withAnnotations(Seq(TreadleBackendAnnotation)) { d =>
+      val c = d.io.client
+      val m = d.io.memory
+      d.io.flush.poke(false.B)
+      c.resp.ready.poke(false.B)
+      m.req.ready.poke(false.B)
+      m.resp.valid.poke(false.B)
+      def await(b: Bool): Unit = {
+        for (_ <- 0 until 32 if !b.peek().litToBoolean) d.clock.step()
+        b.expect(true.B)
+      }
+      val payload = BigInt("0102030405060708", 16)
+      for (i <- 0 to 1) {
+        val offset = if (i == 0) 60 else 0
+        val mask = BigInt(5) << offset
+        val data = ((payload >> (32 * i)) & 0xffffffffL) << (8 * offset)
+        val old = BigInt((if (i == 0) "aa" else "bb") * 64, 16)
+        val keep = BigInt("00ff00ff", 16) << (8 * offset)
+        val merged = (old & ~keep) | (data & keep)
+        def issue(write: Boolean): Unit = {
+          c.req.bits.jobId.poke(1.U)
+          c.req.bits.epoch.poke(0.U)
+          c.req.bits.tag.poke(i.U)
+          c.req.bits.write.poke(write.B)
+          c.req.bits.addr.poke((64 * i).U)
+          c.req.bits.data.poke(data.U)
+          c.req.bits.mask.poke(mask.U)
+          c.req.valid.poke(true.B)
+          await(c.req.ready); d.clock.step(); c.req.valid.poke(false.B)
+        }
+        def exchange(put: Boolean, value: BigInt, fail: Boolean = false): Unit = {
+          await(m.req.valid)
+          m.req.bits.addr.expect((64 * i).U)
+          m.req.bits.write.expect(put.B)
+          if (put) { m.req.bits.mask.expect(mask.U); m.req.bits.data.expect(merged.U) }
+          val tag = m.req.bits.tag.peek()
+          m.req.ready.poke(true.B); d.clock.step(); m.req.ready.poke(false.B)
+          m.resp.bits.tag.poke(tag)
+          m.resp.bits.data.poke(value.U)
+          m.resp.bits.error.poke(fail.B)
+          m.resp.bits.fault.poke(if (fail) EvuFault.Access else EvuFault.None)
+          m.resp.valid.poke(true.B); await(m.resp.ready); d.clock.step(); m.resp.valid.poke(false.B)
+        }
+        issue(true); exchange(false, old); exchange(true, 0)
+        await(c.resp.valid); c.resp.bits.error.expect(false.B)
+        c.resp.ready.poke(true.B); d.clock.step(); c.resp.ready.poke(false.B)
+        issue(false); exchange(false, merged, fail = i == 1)
+        await(c.resp.valid); d.clock.step(2)
+        c.resp.bits.tag.expect(i.U)
+        c.resp.bits.error.expect((i == 1).B)
+        c.resp.bits.fault.expect(if (i == 1) EvuFault.Access else EvuFault.None)
+        c.resp.bits.data.expect((if (i == 1) BigInt(0) else merged).U)
+        c.resp.ready.poke(true.B); d.clock.step(); c.resp.ready.poke(false.B)
+      }
+      d.io.busy.expect(false.B)
+    }
+  }
+
+  it should "isolate faults between jobs and epochs reading the same physical line" in {
+    test(new EvuVmuLineCoalescer(EvuParams(enable = true)))
+      .withAnnotations(Seq(TreadleBackendAnnotation)) { d =>
+        val req = d.io.client.req
+        val mem = d.io.memory
+        val resp = d.io.client.resp
+        d.io.flush.poke(false.B)
+        resp.ready.poke(false.B)
+        mem.req.ready.poke(false.B)
+        mem.resp.valid.poke(false.B)
+        req.bits.addr.poke(128.U)
+        req.bits.write.poke(false.B)
+        req.bits.mask.poke(((BigInt(1) << 64) - 1).U)
+        req.bits.data.poke(0.U)
+        def read(tag: Int, job: Int, epoch: Int): Unit = {
+          req.valid.poke(true.B)
+          req.bits.jobId.poke(job.U)
+          req.bits.tag.poke(tag.U)
+          req.bits.epoch.poke(epoch.U)
+          req.ready.expect(true.B)
+          d.io.loadMerge.expect(false.B)
+          d.clock.step()
+          req.valid.poke(false.B)
+        }
+        read(1, 1, 0)
+        mem.req.ready.poke(true.B)
+        mem.req.valid.expect(true.B)
+        val first = mem.req.bits.tag.peek().litValue
+        read(2, 2, 0)
+        mem.req.ready.poke(false.B)
+        read(3, 1, 1)
+        mem.resp.bits.tag.poke(first.U)
+        mem.resp.bits.error.poke(true.B)
+        mem.resp.bits.fault.poke(EvuFault.Access)
+        mem.resp.bits.data.poke(0.U)
+        mem.resp.valid.poke(true.B)
+        mem.resp.ready.expect(true.B)
+        d.clock.step()
+        mem.resp.valid.poke(false.B)
+        d.clock.step(2)
+        resp.ready.poke(true.B)
+        resp.valid.expect(true.B)
+        resp.bits.tag.expect(1.U)
+        resp.bits.error.expect(true.B)
+        resp.bits.fault.expect(EvuFault.Access)
+        d.clock.step()
+        read(1, 1, 0) // recycled id must issue a new Get, not inherit the fault
+        mem.req.ready.poke(true.B)
+        var returned = Set.empty[Int]
+        for (_ <- 0 until 3) {
+          mem.req.valid.expect(true.B)
+          mem.req.bits.write.expect(false.B)
+          mem.resp.bits.tag.poke(mem.req.bits.tag.peek())
+          d.clock.step()
+          mem.resp.bits.error.poke(false.B)
+          mem.resp.bits.fault.poke(EvuFault.None)
+          mem.resp.bits.data.poke(91.U)
+          mem.resp.valid.poke(true.B)
+          mem.req.ready.poke(false.B)
+          mem.resp.ready.expect(true.B)
+          d.clock.step()
+          mem.resp.valid.poke(false.B)
+          resp.valid.expect(true.B)
+          returned += resp.bits.tag.peek().litValue.toInt
+          resp.bits.error.expect(false.B)
+          resp.bits.data.expect(91.U)
+          d.clock.step()
+          mem.req.ready.poke(true.B)
+        }
+        returned shouldBe Set(1, 2, 3)
+        d.io.busy.expect(false.B)
+      }
+  }
+
   behavior of "Store merging during an existing line Get"
 
   for (error <- Seq(0, 1, 2)) {
@@ -60,11 +193,9 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
             r.bits.jobId.poke(owner.U)
             r.bits.epoch.poke(0.U)
             r.bits.tag.poke(owner.U)
-            r.bits.addr.poke((128 + owner * 4).U)
-            r.bits.bytes.poke(4.U)
-            r.bits.mask.poke(15.U)
-            r.bits.data.poke((0x12340000L + owner).U)
-            r.bits.fullLineData.poke(false.B)
+            r.bits.addr.poke(128.U)
+            r.bits.mask.poke((15 << (owner * 4)).U)
+            r.bits.data.poke((BigInt(0x12340000L + owner) << (owner * 32)).U)
             r.bits.write.poke(true.B)
             await(r.ready)
             if (accept) { dut.clock.step(); r.valid.poke(false.B) }
@@ -171,11 +302,9 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           req.bits.jobId.poke(1.U)
           req.bits.epoch.poke(0.U)
           req.bits.tag.poke(5.U)
-          req.bits.addr.poke(132.U)
-          req.bits.bytes.poke(4.U)
-          req.bits.mask.poke(15.U)
-          req.bits.data.poke(0x12345678L.U)
-          req.bits.fullLineData.poke(false.B)
+          req.bits.addr.poke(128.U)
+          req.bits.mask.poke(240.U)
+          req.bits.data.poke((BigInt(0x12345678L) << 32).U)
           req.bits.write.poke(true.B)
           await(req.ready)
           dut.clock.step()
@@ -242,7 +371,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
 
   for (error <- Seq(false, true); aligned <- Seq(false, true)) {
     it should s"retain a same-line reader joining on the return cycle (error=$error, aligned=$aligned)" in {
-      test(new EvuVmuLineCoalescer(EvuParams(enable = true), alignedLines = aligned))
+      test(new EvuVmuLineCoalescer(EvuParams(enable = true, mlenBits = if (aligned) 512 else 64)))
         .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
           val req = dut.io.client.req
           val resp = dut.io.client.resp
@@ -256,10 +385,8 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           req.bits.epoch.poke(0.U)
           req.bits.tag.poke(3.U)
           req.bits.addr.poke(128.U)
-          req.bits.bytes.poke((if (aligned) 64 else 4).U)
           req.bits.mask.poke(15.U)
           req.bits.data.poke(0.U)
-          req.bits.fullLineData.poke(false.B)
           req.bits.write.poke(false.B)
           req.ready.expect(true.B)
           dut.clock.step()
@@ -269,7 +396,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           val busTag = mem.req.bits.tag.peek().litValue
           dut.clock.step()
 
-          val line = BigInt("89abcdef01234567", 16)
+          val line = BigInt("fedcba987654321089abcdef01234567", 16)
           val fault = if (error) EvuFault.Bus else EvuFault.None
           mem.resp.bits.tag.poke(busTag.U)
           mem.resp.bits.data.poke(line.U)
@@ -278,7 +405,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           mem.resp.valid.poke(true.B)
           req.valid.poke(true.B)
           req.bits.tag.poke(1.U)
-          req.bits.addr.poke((if (aligned) 128 else 132).U)
+          req.bits.addr.poke((if (aligned) 128 else 136).U)
           req.ready.expect(true.B)
           dut.io.loadMerge.expect(true.B)
           mem.resp.ready.expect(true.B)
@@ -290,7 +417,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
             resp.bits.error.expect(error.B)
             resp.bits.fault.expect(fault)
           }
-          if (aligned) resp.valid.expect(false.B) else checkResponse(3, line)
+          if (aligned) resp.valid.expect(false.B) else checkResponse(3, line & ((BigInt(1) << 64) - 1))
           dut.clock.step()
           req.valid.poke(false.B)
           mem.resp.valid.poke(false.B)
@@ -298,7 +425,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           mem.resp.bits.error.poke(false.B)
           mem.resp.bits.fault.poke(EvuFault.None)
           resp.ready.poke(false.B)
-          val secondRead = if (aligned) line else line >> 32
+          val secondRead = if (aligned) line else line >> 64
           checkResponse(1, secondRead)
           dut.clock.step(3)
           resp.ready.poke(true.B)
@@ -316,7 +443,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
   }
 
   it should "merge on the Get grant but never change the payload of a departing Put" in {
-    test(new EvuVmuLineCoalescer(EvuParams(enable = true), alignedLines = true))
+    test(new EvuVmuLineCoalescer(EvuParams(enable = true)))
       .withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
         val req = dut.io.client.req
         val mem = dut.io.memory
@@ -331,8 +458,6 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
         req.bits.write.poke(true.B)
         req.bits.epoch.poke(0.U)
         req.bits.addr.poke(128.U)
-        req.bits.bytes.poke(64.U)
-        req.bits.fullLineData.poke(false.B)
         def offer(i: Int): Unit = {
           req.bits.jobId.poke(i.U)
           req.bits.tag.poke(i.U)
@@ -356,6 +481,10 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
         mem.resp.valid.poke(false.B)
         offer(2)
         req.valid.poke(true.B)
+        mem.req.ready.poke(false.B)
+        req.ready.expect(false.B) // even a stalled Put has its final payload
+        dut.clock.step(2)
+        mem.req.ready.poke(true.B)
         mem.req.valid.expect(true.B)
         mem.req.bits.write.expect(true.B)
         mem.req.bits.mask.expect(3.U)
@@ -395,10 +524,8 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           req.bits.epoch.poke(0.U)
           req.bits.tag.poke(0.U)
           req.bits.addr.poke(128.U)
-          req.bits.bytes.poke(4.U)
           req.bits.mask.poke(15.U)
           req.bits.data.poke(0x12345678L.U)
-          req.bits.fullLineData.poke(false.B)
           req.bits.write.poke(true.B)
           req.ready.expect(true.B)
           dut.clock.step()
@@ -413,7 +540,7 @@ class EvuRmwStoreCoalescingSpec extends AnyFlatSpec with ChiselScalatestTester w
           req.valid.poke(true.B)
           req.bits.jobId.poke(1.U)
           req.bits.tag.poke(1.U)
-          req.bits.addr.poke((if (conflict == "overlapping_store") 128 else 132).U)
+          req.bits.mask.poke((if (conflict == "overlapping_store") 15 else 240).U)
           req.bits.epoch.poke((if (conflict == "different_epoch") 1 else 0).U)
           req.bits.write.poke((conflict != "dependent_load").B)
           req.ready.expect(false.B)

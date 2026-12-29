@@ -57,7 +57,6 @@ class EvuPerf extends Bundle {
   val vrfPrefetchDiscarded = UInt(64.W)
   val scalarForwards = UInt(64.W)
   val memoryOrderStalls = UInt(64.W)
-  val registerHazardStalls = UInt(64.W)
   val memoryComputeOverlap = UInt(64.W)
   val vmuLoadMerges = UInt(64.W)
   val vmuStoreMerges = UInt(64.W)
@@ -90,7 +89,7 @@ object EvuJobState {
 /** External vector client. Its node is attached to the tile's private HBL2 xbar. */
 class EvuTop(val evuParams: EvuParams, val cpuOwnedPc: Boolean = false)(implicit p: Parameters) extends LazyModule {
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(
-    Seq(TLMasterParameters.v1("XSAIExternalVector", IdRange(0, evuParams.maxMemOutstanding))),
+    Seq(TLMasterParameters.v1("XSAIExternalVector", IdRange(0, evuParams.hblSources))),
     requestFields = Seq(MatrixField(2))
   )))
 
@@ -112,7 +111,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   private val vectorParameters = p.alterMap(Map(
     TileVisibilityNodeKey -> outer.visibilityNode
   ))
-  private val vectorBackend   = Module(new EvuVectorBackend(ep, unifiedCommands = true)(vectorParameters))
+  private val vectorBackend   = Module(new EvuVectorBackend(ep)(vectorParameters))
   private val dispatchAdapter = Module(new EvuDispatchAdapter(ep))
   private val commandArbiter  = Module(new Arbiter(new EvuCommand(ep), 2))
   private val commandTable = Module(new EvuCommandTable(ep, outer.cpuOwnedPc))
@@ -120,14 +119,14 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   private val nextJobId = commandTable.io.nextId
   private val currentEpoch     = RegInit(0.U(2.W))
   commandTable.io.flush := io.flush
-  vectorBackend.io.commandHead.get := commandTable.io.scheduleHead
-  vectorBackend.io.commandTail.get := nextJobId
+  vectorBackend.io.commandHead := commandTable.io.scheduleHead
+  vectorBackend.io.commandTail := nextJobId
   vectorBackend.io.reportHead.foreach { head =>
     head.valid := commandTable.io.busy && !commandTable.io.completed(commandTable.io.head)
     head.bits := commandTable.io.head
   }
-  vectorBackend.io.commandEpoch.get := currentEpoch
-  commandTable.io.scheduleRelease := vectorBackend.io.scheduleRelease.get
+  vectorBackend.io.commandEpoch := currentEpoch
+  commandTable.io.scheduleRelease := vectorBackend.io.scheduleRelease
   commandTable.io.traceId.foreach(_ := vectorBackend.io.traceId.get)
   vectorBackend.io.tracePc.foreach(_ := commandTable.io.tracePc.get)
   // EVU-local RVV state.  It is architectural state of the single Saturn
@@ -198,14 +197,8 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   // The command table admits reuse of the retiring row in this same cycle.
   commandArbiter.io.out.ready := issuedCommand.ready && !io.flush && hasJobSlot
   val completionArbiter = Module(new Arbiter(new EvuCommandResult(ep), 2))
-  for ((source, index) <- Seq(control.io.completion, vectorBackend.io.completion).zipWithIndex) {
-    val result = completionArbiter.io.in(index)
-    result.valid := source.valid
-    source.ready := result.ready
-    result.bits.jobId := source.bits.jobId
-    result.bits.epoch := source.bits.epoch
-    result.bits.outcome := source.bits.outcome
-  }
+  completionArbiter.io.in(0) <> control.io.completion
+  completionArbiter.io.in(1) <> vectorBackend.io.completion
   commandTable.io.result <> completionArbiter.io.out
   io.completion <> commandTable.io.completion
   control.io.flush := io.flush
@@ -240,31 +233,13 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   val tagRouter = Module(new EvuMemoryTagRouter(ep))
   // VMU beats are MLEN-aligned and divide a cache line. With coalescing, all
   // requests leaving the coalescer are full physical Gets or preserved Puts.
-  val lineAdapter = Module(new EvuHbl2LineAdapter(ep, coalescedLines = ep.vmuLineCoalescing))
-  val vmuLines = Module(new EvuVmuLineCoalescer(ep, alignedLines = ep.mlenBytes == 64))
+  val lineAdapter = Module(new EvuHbl2LineAdapter(ep))
+  val vmuLines = Module(new EvuVmuLineCoalescer(ep))
   vmuLines.io.flush := io.flush
   tagRouter.io.flush := io.flush
   tagRouter.io.adapterBusy := lineAdapter.io.busy
   tagRouter.io.client <> vmuLines.io.memory
-  val vectorReq = vmuLines.io.client.req
-  vectorReq.valid := vectorBackend.io.memory.req.valid
-  vectorBackend.io.memory.req.ready := vectorReq.ready
-  vectorReq.bits.addr := vectorBackend.io.memory.req.bits.addr
-  vectorReq.bits.data := vectorBackend.io.memory.req.bits.data
-  vectorReq.bits.mask := vectorBackend.io.memory.req.bits.mask
-  vectorReq.bits.fullLineData := false.B
-  vectorReq.bits.bytes := ep.mlenBytes.U
-  vectorReq.bits.write := vectorBackend.io.memory.req.bits.write
-  vectorReq.bits.tag := vectorBackend.io.memory.req.bits.tag
-  vectorReq.bits.jobId := vectorBackend.io.memory.req.bits.jobId
-  vectorReq.bits.epoch := vectorBackend.io.memory.req.bits.epoch
-  val vectorResp = vmuLines.io.client.resp
-  vectorBackend.io.memory.resp.valid := vectorResp.valid
-  vectorBackend.io.memory.resp.bits.data := vectorResp.bits.data
-  vectorBackend.io.memory.resp.bits.error := vectorResp.bits.error
-  vectorBackend.io.memory.resp.bits.fault := vectorResp.bits.fault
-  vectorBackend.io.memory.resp.bits.tag := vectorResp.bits.tag
-  vectorResp.ready := vectorBackend.io.memory.resp.ready
+  vmuLines.io.client <> vectorBackend.io.memory
   val memReq = tagRouter.io.memory.req
   val memResp = tagRouter.io.memory.resp
   lineAdapter.io.client <> tagRouter.io.memory
@@ -286,7 +261,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   // Unsupported addresses complete locally, including requests draining a flush.
   // Local access faults differ only by source. Keep the same queue credits
   // across flush; the line adapter still needs each response to drain its tag.
-  val accessErrors = Module(new Queue(UInt(ep.memoryTagWidth.W), ep.maxMemOutstanding))
+  val accessErrors = Module(new Queue(UInt(ep.memoryTagWidth.W), ep.hblSources))
   accessErrors.io.enq.valid := physicalReq.valid && !legal
   accessErrors.io.enq.bits := physicalReq.bits.tag
   physicalReq.ready := Mux(legal, bus.a.ready, accessErrors.io.enq.ready)
@@ -307,8 +282,8 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   bus.d.ready := busResponses.io.in(1).ready
   // Observe the actual physical PutFullData transactions, including each
   // half of a virtual access spanning noncontiguous physical pages.
-  val physicalStores = Reg(Vec(ep.maxMemOutstanding, new EvuStoreTrace))
-  val tracedStore = RegInit(VecInit.fill(ep.maxMemOutstanding)(false.B))
+  val physicalStores = Reg(Vec(ep.hblSources, new EvuStoreTrace))
+  val tracedStore = RegInit(VecInit.fill(ep.hblSources)(false.B))
   when(bus.a.fire) {
     val tag = physicalReq.bits.tag
     physicalStores(tag).addr := physicalAddress
@@ -328,7 +303,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   lineAdapter.io.memory.resp <> responseBuffer.io.deq
   memoryBusy := responseBuffer.io.deq.valid || lineAdapter.io.busy || tagRouter.io.busy || vmuLines.io.busy
   when(bus.d.valid) {
-    assert(bus.d.bits.source < ep.maxMemOutstanding.U, "EVU HBL2 response source out of range")
+    assert(bus.d.bits.source < ep.hblSources.U, "EVU HBL2 response source out of range")
   }
 
   io.busy := control.io.busy || vectorBackend.io.busy ||
@@ -410,7 +385,6 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
   io.perf.vrfPrefetchDiscarded := vectorBackend.io.vrfPerf.prefetchDiscarded
   io.perf.scalarForwards := vectorBackend.io.vrfPerf.scalarForwards
   io.perf.memoryOrderStalls := vectorBackend.io.memoryOrderStalls
-  io.perf.registerHazardStalls := vectorBackend.io.registerHazardStalls
   io.perf.memoryComputeOverlap := vectorBackend.io.memoryComputeOverlap
   io.perf.vmuLoadMerges := perfVmuLoadMerges
   io.perf.vmuStoreMerges := perfVmuStoreMerges
@@ -472,9 +446,9 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
     when(io.drain.response.fire) {
       drainIndex := drainIndex + 1.U
       when(trace.asBool) {
-        printf(p"[EVU-CONFIG] drain=${drainIndex} dlen=${ep.dlenBits.U} mlen=${ep.mlenBits.U} vlen=${ep.vlenBits.U} fma_contexts=${ExecuteContextLayout.forPath("fp_fma", ep).ordinary.U} int_contexts=${ExecuteContextLayout.forPath("int", ep).ordinary.U} reduction_contexts=${ep.reductionContexts.U} reduction_owner_lookahead=1 oldest_completion=1 fp32_div_lanes=${(if (ep.parallelFp32Div) ep.dlenBits / 32 else 1).U} slide_prefetch=${ep.slidePrefetch.B} command_depth=${ep.commandDepth.U} unified_commands=1 completion_fifo=0\n")
+        printf(p"[EVU-CONFIG] drain=${drainIndex} dlen=${ep.dlenBits.U} mlen=${ep.mlenBits.U} vlen=${ep.vlenBits.U} fma_contexts=${ExecuteContextLayout.forPath("fp_fma").ordinary.U} int_contexts=${ExecuteContextLayout.forPath("int").ordinary.U} reduction_contexts=${ExecuteContextLayout.reductionContexts.U} reduction_owner_lookahead=1 oldest_completion=1 fp32_div_lanes=${(ep.dlenBits / 32).U} slide_prefetch=1 command_depth=${ep.commandDepth.U} unified_commands=1 completion_fifo=0\n")
         printf(p"[EVU-JOB] drain=${drainIndex} full=${jobPerf.io.full} head=${jobPerf.io.headBlocked} release=${jobPerf.io.fullRelease}\n")
-        printf(p"[EVU-VMU] drain=${drainIndex} t=${perfCycles} cmd=${memoryCounters(0)} tag=${memoryCounters(1)} get=${memoryCounters(2)} put=${memoryCounters(3)} partial=${memoryCounters(4)} full=${memoryCounters(5)} ack=${memoryCounters(6)} entry=${memoryCounters(7)} win=${vectorBackend.io.memoryOrderStalls} merge=${perfVmuStoreMerges} rmwget=${rmwGets} rmwmerge=${rmwMerges}\n")
+        printf(p"[EVU-VMU] drain=${drainIndex} t=${perfCycles} cmd=${memoryCounters(0)} tag=${memoryCounters(1)} get=${memoryCounters(2)} put=${memoryCounters(3)} partial=${memoryCounters(4)} full=${memoryCounters(5)} ack=${memoryCounters(6)} entry=${memoryCounters(7)} win=${vectorBackend.io.memoryOrderStalls} merge=${perfVmuStoreMerges} rmwget=${rmwGets} rmwmerge=${rmwMerges} load_merge=${perfVmuLoadMerges}\n")
         val exe = vectorBackend.io.executionPerf
         val vrf = vectorBackend.io.vrfPerf
         printf(p"[EVU-INTCTX] drain=${drainIndex} candidate=${exe.intCandidateIdle} raw=${exe.intCandidateRaw} destination=${exe.intCandidateDestination} independent=${exe.intCandidateIndependent} second=${exe.intSecondIssues} overlap=${exe.intSecondOverlapIssues}\n")
@@ -484,7 +458,7 @@ class EvuTopImp(outer: EvuTop)(implicit p: Parameters) extends LazyModuleImp(out
         for ((name, index) <- xiangshan.evu.common.EvuDispatchPerf.names.zipWithIndex) {
           printf(p"[EVU-DISPATCH] drain=${drainIndex} path=${name} queue=${exe.dispatchQueueWait(index)}\n")
         }
-        printf(p"[EVU-EXE] drain=${drainIndex} dep=${exe.dependencyWait} operand=${exe.operandWait} feedback=${exe.feedbackWait} perm=${exe.permutationWait} wb=${exe.writebackWait} fu=${exe.executionWait} grant=${vrf.readGrantWait} resp=${vrf.readResponseWait} e0=${vrf.scalarForwards} early=${exe.earlyOperandReads} rpf=${exe.reductionPrefetches} dpw=${vrf.demandPrefetchWait} defer=${vrf.prefetchDeferred} used=${vrf.prefetchUsed} drop=${vrf.prefetchDiscarded} bank=${vrf.bankConflicts} wrblk=${vrf.writeBlocksRead} vfw=${exe.vectorForwards} vnew=${exe.vectorForwardNewer}\n")
+        printf(p"[EVU-EXE] drain=${drainIndex} dep=${exe.dependencyWait} operand=${exe.operandWait} feedback=${exe.feedbackWait} perm=${exe.permutationWait} wb=${exe.writebackWait} fu=${exe.executionWait} grant=${vrf.readGrantWait} resp=${vrf.readResponseWait} e0=${vrf.scalarForwards} early=${exe.earlyOperandReads} rpf=${exe.reductionPrefetches} dpw=${vrf.demandPrefetchWait} defer=${vrf.prefetchDeferred} used=${vrf.prefetchUsed} drop=${vrf.prefetchDiscarded} bank=${vrf.bankConflicts} wrblk=${vrf.writeBlocksRead} vfw=${exe.vectorForwards}\n")
         for ((name, index) <- xiangshan.evu.common.EvuFuPerf.names.zipWithIndex) {
           val fu = exe.byFu(index)
           printf(p"[EVU-FU] drain=${drainIndex} path=${name} issue=${fu.issue} busy=${fu.busy} dep=${fu.dependencyWait} operand=${fu.operandWait} feedback=${fu.feedbackWait} perm=${fu.permutationWait} wb=${fu.writebackWait} fu=${fu.executionWait} queue=${fu.queueWait} dispatch=${fu.dispatchBlocked} idle=${fu.idleWithWork} arb=${fu.readyArbitrationWait} qi=${fu.queueIdle} slot=${fu.resultSlotWait} pri=${fu.priorityIssues} nowork=${fu.noWork} loadwait=${fu.loadWait} fwait=${fu.forwardWait}\n")

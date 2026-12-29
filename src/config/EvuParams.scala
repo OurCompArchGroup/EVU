@@ -4,82 +4,55 @@ import chisel3._
 import chisel3.experimental.dataview._
 import chisel3.util.{isPow2, log2Ceil}
 
+/** Supported combinations of optional instructions, shared by XSAI and the RTL exporters. */
+sealed trait EvuProfile {
+  final def hasMatrixOps: Boolean = this != EvuProfile.Base
+  final def hasPackedProduct: Boolean = this == EvuProfile.Packed
+}
+object EvuProfile {
+  case object Base extends EvuProfile
+  case object Matrix extends EvuProfile
+  case object Packed extends EvuProfile
+}
+
 /** XSAI command window, vector backend and HBL2 interface parameters. */
 case class EvuParams(
-    enable:          Boolean = false,
-    enableDifftest:   Boolean = false,
-    vlenBits:        Int = 4096,
-    dlenBits:        Int = 512,
-    mlenBits:        Int = 512,
-    vectorRegs:      Int = 32,
-    lanes:              Int = 8,
-    // Eight lanes of four 64-bit, 1RW banks retain the 16 KiB VRF.
-    vrfBanks:           Int = 4,
-    dispatchDepth:      Int = 4,
-    loadIssueDepth:     Int = 8,
-    storeIssueDepth:    Int = 8,
-    executeIssueDepth:  Int = 8,
-    specialIssueDepth:  Int = 8,
-    loadInflightDepth:  Int = 32,
-    loadResponseDepth:  Int = 32,
-    maxMemOutstanding:  Int = 8,
-    memoryCommandDepth: Int = 4,
-    commandDepth:       Int = 32,
-    // Allow chainable commands to defer dependencies to Saturn's EG scoreboard.
-    egChaining: Boolean = true,
-    vmuLineCoalescing: Boolean = true,
-    splitFpIssue: Boolean = true,
-    parallelFp32Div: Boolean = true,
-    reductionContexts: Int = 2,
-    fmaOrdinaryContexts: Int = 2,
-    scalarInstructions: Boolean = true,
-    decoupledAmuIssue: Boolean = true,
-    completionLookahead: Boolean = true,
-    interleaveReductions: Boolean = true,
-    fp32MinMaxTree: Boolean = true,
-    singleGroupMinMax: Boolean = true,
-    alignedSlide: Boolean = true,
-    singleGroupSlide: Boolean = true,
-    crossInstructionPrefetch: Boolean = true,
-    slidePrefetch: Boolean = true,
-    extendedResultForwarding: Boolean = true,
-    shortResultForwarding: Boolean = true,
-    matrixOperandFormats: Boolean = false,
-    packedE4M3Product: Boolean = false
+    enable: Boolean = false,
+    enableDifftest: Boolean = false,
+    profile: EvuProfile = EvuProfile.Base,
+    vlenBits: Int = 4096,
+    dlenBits: Int = 512,
+    mlenBits: Int = 512,
+    vrfBanks: Int = 4,
+    memoryCommandDepth: Int = 4
 ) {
-  require(!enable || scalarInstructions, "EVU ABI v2 requires the complete E0 math group (EVCAP[28])")
-  require(!matrixOperandFormats || (splitFpIssue && vlenBits == 4096 && dlenBits == 512))
-  require(!packedE4M3Product || (splitFpIssue && vlenBits == 4096 && dlenBits == 512))
+  // Command IDs, issue slots and load tags have different lifetimes.
+  val commandDepth = 32
+  val dispatchDepth = 4
+  val issueDepth = 8
+  val loadInflightDepth = 32
+  val loadResponseDepth = 32
+  // The instruction encoding has five register bits; each lane is 64 bits.
+  val vectorRegs = 32
+  val laneBits = 64
+  val lanes = dlenBits / laneBits
+  // The VMU maps its local transaction tags to eight HBL2 source IDs.
+  val hblSources = 8
+
+  require(!profile.hasMatrixOps || (vlenBits == 4096 && dlenBits == 512))
   require(dlenBits >= 64 && isPow2(dlenBits))
   require(vlenBits > dlenBits && isPow2(vlenBits), "EG addresses concatenate the register and group indices")
   require(mlenBits >= 64 && mlenBits <= 512 && mlenBits <= dlenBits && isPow2(mlenBits))
-  require(vectorRegs == 32, "The xv.* instruction format addresses 32 EVU registers")
-  require(lanes > 0 && dlenBits % lanes == 0)
-  // Each 64-bit lane slice packs byte, halfword or word elements.
-  // Lane width is independent of the maximum 32-bit element width.
-  require(dlenBits / lanes == 64, "EVU currently requires 64-bit lane slices")
   require(vrfBanks >= 2 && (vrfBanks & (vrfBanks - 1)) == 0,
     "EVU requires a power-of-two number of VRF banks per lane")
   require((vlenBits / dlenBits) * vectorRegs % vrfBanks == 0,
     "EVU element groups must divide evenly across VRF banks")
-  require(dispatchDepth > 0 && loadIssueDepth > 0 && storeIssueDepth > 0)
-  require(executeIssueDepth > 0 && specialIssueDepth > 0)
-  require(loadInflightDepth >= maxMemOutstanding)
-  require(loadResponseDepth >= maxMemOutstanding)
-  // VMU line transactions are remapped onto the HBL2 source pool.
-  require(maxMemOutstanding >= 8 && (maxMemOutstanding & (maxMemOutstanding - 1)) == 0)
-  require(commandDepth > 0)
-  require(memoryCommandDepth >= 1 && memoryCommandDepth <= 4 && memoryCommandDepth <= commandDepth)
-  require(commandDepth <= 32 && (commandDepth & (commandDepth - 1)) == 0,
-    "EVU job IDs must fit the Saturn VAT space and wrap at a power of two")
-  require(reductionContexts >= 1 && reductionContexts <= 4)
-  require(fmaOrdinaryContexts >= 1 && fmaOrdinaryContexts <= 2)
+  require(memoryCommandDepth >= 1 && memoryCommandDepth <= 4)
 
   val vlenBytes:     Int = vlenBits / 8
   val mlenBytes:     Int = mlenBits / 8
-  val memoryTagWidth: Int = log2Ceil(maxMemOutstanding)
+  val memoryTagWidth: Int = log2Ceil(hblSources)
   val regIndexWidth: Int = log2Ceil(vectorRegs)
-  val laneBits:      Int = dlenBits / lanes
   val translationPages: Int = (8 * vlenBytes + 4095) / 4096 + 1
 }
 
@@ -133,12 +106,4 @@ class EvuClientResult(p: EvuParams, cpuOwnedPc: Boolean) extends EvuCommandOutco
   val vd = Option.when(!cpuOwnedPc)(UInt(p.regIndexWidth.W))
   val epoch = Option.when(!cpuOwnedPc)(UInt(2.W))
   val jobId = Option.when(!cpuOwnedPc)(UInt(log2Ceil(p.commandDepth).W))
-}
-
-/** Execution-unit result, before ordering and epoch checks in the EVU command table. */
-class EvuCompletion(p: EvuParams) extends EvuStatus {
-  val opcode = UInt(8.W)
-  val vd = UInt(p.regIndexWidth.W)
-  val jobId = UInt(log2Ceil(p.commandDepth).W)
-  val epoch = UInt(2.W)
 }

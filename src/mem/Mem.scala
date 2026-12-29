@@ -10,13 +10,12 @@ import xiangshan.evu.common._
 
 class LSIQEntry(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val op = new VectorMemMacroOp
-  val range = Option.when(vParams.evuCommandSubset)(new SingleFieldRange)
+  val range = new SingleFieldRange
   def bound_all = op.mop =/= mopUnit || op.conservativeOrdering
   // Keep page crossings and the carry past the highest possible start address.
   val endExclusive = UInt((paddrBits + 1).W)
-  val ld_dep_mask = Vec(vParams.vliqEntries, Bool())
-  val st_dep_mask = Vec(vParams.vsiqEntries, Bool())
-  val st_conflicts = Vec(vParams.vsiqEntries, Bool())
+  val ld_dep_mask = Vec(vParams.memoryQueueDepth, Bool())
+  val st_conflicts = Vec(vParams.memoryQueueDepth, Bool())
 
   def overlaps(other: LSIQEntry) = {
     // Compare complete ranges, including a unit-stride access crossing a page.
@@ -59,11 +58,6 @@ class VectorMemIO(implicit p: Parameters) extends CoreBundle()(p) with HasVector
   val store_ack = Flipped(Decoupled(new MemResponse(mLenB, dmemTagBits)))
 }
 
-class VectorSGMemIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
-  val req = Vec(vParams.vsgPorts, Decoupled(new MemRequest(1, sgmemTagBits)))
-  val resp = Vec(vParams.vsgPorts, Input(Valid(new MemResponse(1, sgmemTagBits))))
-}
-
 class VectorStoreData(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val stdata = UInt(mLen.W)
   val stmask = UInt(mLenB.W)
@@ -79,26 +73,19 @@ class VectorStoreData(implicit p: Parameters) extends CoreBundle()(p) with HasVe
   }
 }
 
-
 class VectorMemDatapathIO(implicit p: Parameters) extends CoreBundle()(p) with HasVectorParams {
   val lresp = Decoupled(new Bundle {
     val data = UInt(mLen.W)
     val debug_id = UInt(debugIdSz.W)
   })
   val sdata = Flipped(Decoupled(new VectorStoreData))
-
-  val mask_pop = Decoupled(new CompactorReq(mLenB))
-  val mask_data = Input(Vec(mLenB, Bool()))
-  val index_pop = Decoupled(new CompactorReq(mLenB))
-  val index_data = Input(Vec(mLenB, UInt(8.W)))
 }
 
-class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
+class VectorMemUnit(implicit p: Parameters) extends CoreModule()(p) with HasVectorParams {
   val io = IO(new Bundle {
     val enq = Flipped(Decoupled(new VectorMemMacroOp))
 
     val dmem = new VectorMemIO
-    val sgmem = sgSize.map(_ => new VectorSGMemIO)
 
     val vu = new VectorMemDatapathIO
 
@@ -111,26 +98,22 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
     u := Mux(n === sz.U, 0.U, n)
   }
 
-  val sgas = sgSize.map { size => Module(new ScatterGatherAddrGen(size)) }
-
-  private def addressSequencer(): AddressSequencer =
-    if (vParams.evuCommandSubset) Module(new SingleFieldAddrGen) else Module(new AddrGen)
-  val las = addressSequencer()
-  val lifq = Module(new LoadOrderBuffer(vParams.vlifqEntries, vParams.vlrobEntries))
+  val las = Module(new SingleFieldAddrGen)
+  val lifq = Module(new LoadOrderBuffer(vParams.evu.loadInflightDepth, vParams.evu.loadResponseDepth))
   val lcu = Module(new LineCompactor(mLenB, UInt(8.W)))
   val lss = Module(new LoadSegmenter)
 
   val scu = Module(new LineCompactor(mLenB, new MaskedByte))
   val sss = Module(new StoreSegmenter)
-  val sas = addressSequencer()
-  val sifq = Module(new DCEQueue(new IFQEntry, vParams.vsifqEntries))
+  val sas = Module(new SingleFieldAddrGen)
+  val sifq = Module(new DCEQueue(new IFQEntry, vParams.evu.hblSources))
 
-  val liq = Reg(Vec(vParams.vliqEntries, new LSIQEntry))
-  val liq_valids    = RegInit(VecInit.fill(vParams.vliqEntries)(false.B))
-  val liq_las       = RegInit(VecInit.fill(vParams.vliqEntries)(false.B))
-  val liq_enq_ptr   = RegInit(0.U(log2Ceil(vParams.vliqEntries).W))
-  val liq_las_ptr   = RegInit(0.U(log2Ceil(vParams.vliqEntries).W))
-  val liq_lss_ptr   = RegInit(0.U(log2Ceil(vParams.vliqEntries).W))
+  val liq = Reg(Vec(vParams.memoryQueueDepth, new LSIQEntry))
+  val liq_valids    = RegInit(VecInit.fill(vParams.memoryQueueDepth)(false.B))
+  val liq_las       = RegInit(VecInit.fill(vParams.memoryQueueDepth)(false.B))
+  val liq_enq_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
+  val liq_las_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
+  val liq_lss_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
 
   val liq_enq_fire = Wire(Bool())
   val liq_las_fire = Wire(Bool())
@@ -140,14 +123,14 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   val liq_las_valid = !liq_las(liq_las_ptr) && liq_valids(liq_las_ptr)
   val liq_lss_valid = liq_valids(liq_lss_ptr)
 
-  val siq = Reg(Vec(vParams.vsiqEntries, new LSIQEntry))
-  val siq_valids    = RegInit(VecInit.fill(vParams.vsiqEntries)(false.B))
-  val siq_sss       = RegInit(VecInit.fill(vParams.vsiqEntries)(false.B))
-  val siq_sas       = RegInit(VecInit.fill(vParams.vsiqEntries)(false.B))
-  val siq_enq_ptr   = RegInit(0.U(log2Ceil(vParams.vsiqEntries).W))
-  val siq_sss_ptr   = RegInit(0.U(log2Ceil(vParams.vsiqEntries).W))
-  val siq_sas_ptr   = RegInit(0.U(log2Ceil(vParams.vsiqEntries).W))
-  val siq_deq_ptr   = RegInit(0.U(log2Ceil(vParams.vsiqEntries).W))
+  val siq = Reg(Vec(vParams.memoryQueueDepth, new LSIQEntry))
+  val siq_valids    = RegInit(VecInit.fill(vParams.memoryQueueDepth)(false.B))
+  val siq_sss       = RegInit(VecInit.fill(vParams.memoryQueueDepth)(false.B))
+  val siq_sas       = RegInit(VecInit.fill(vParams.memoryQueueDepth)(false.B))
+  val siq_enq_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
+  val siq_sss_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
+  val siq_sas_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
+  val siq_deq_ptr   = RegInit(0.U(log2Ceil(vParams.memoryQueueDepth).W))
 
   val siq_enq_fire = Wire(Bool())
   val siq_sss_fire = Wire(Bool())
@@ -162,13 +145,13 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   val enqEnd = Cat(io.enq.bits.page, io.enq.bits.base_offset) +& enqBytes
   require(enqEnd.getWidth == paddrBits + 1)
 
-  // Ranges stay fixed until retirement. Snapshot older conflicts once; the
-  // mask/index streams still need the unfiltered cross-queue order below.
+  // Snapshot older overlapping ranges when the command enters the queue.
   val incoming = Wire(new LSIQEntry)
   incoming := DontCare
   incoming.op := io.enq.bits
   incoming.endExclusive := enqEnd
-  incoming.range.foreach { range =>
+  locally {
+    val range = incoming.range
     val op = io.enq.bits
     // Share the restart multiply across load and store. Keep the original
     // base and exclusive end for conservative ordering of the full range.
@@ -179,44 +162,43 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
 
   when (liq_enq_fire) {
     liq(liq_enq_ptr).op := io.enq.bits
-    liq(liq_enq_ptr).range.foreach(_ := incoming.range.get)
+    liq(liq_enq_ptr).range := incoming.range
     liq(liq_enq_ptr).endExclusive := enqEnd
-    liq(liq_enq_ptr).st_dep_mask := siq_valids
     liq(liq_enq_ptr).st_conflicts := VecInit(siq.indices.map(i => siq_valids(i) && incoming.overlaps(siq(i))))
     liq_las(liq_enq_ptr) := false.B
-    ptrIncr(liq_enq_ptr, vParams.vliqEntries)
+    ptrIncr(liq_enq_ptr, vParams.memoryQueueDepth)
     liq_valids(liq_enq_ptr) := true.B
   }
   when (liq_las_fire) {
-    ptrIncr(liq_las_ptr, vParams.vliqEntries)
+    ptrIncr(liq_las_ptr, vParams.memoryQueueDepth)
     liq_las(liq_las_ptr) := true.B
   }
   when (liq_lss_fire) {
-    ptrIncr(liq_lss_ptr, vParams.vliqEntries)
+    ptrIncr(liq_lss_ptr, vParams.memoryQueueDepth)
     liq_valids(liq_lss_ptr) := false.B
     assert(liq_las(liq_lss_ptr) || (liq_lss_ptr === liq_las_ptr && liq_las_fire))
   }
 
   when (siq_enq_fire) {
     siq(siq_enq_ptr).op := io.enq.bits
-    siq(siq_enq_ptr).range.foreach(_ := incoming.range.get)
+    siq(siq_enq_ptr).range := incoming.range
     siq(siq_enq_ptr).endExclusive := enqEnd
     siq(siq_enq_ptr).ld_dep_mask := VecInit(liq.indices.map(i => liq_valids(i) && incoming.overlaps(liq(i))))
     siq_sss(siq_enq_ptr) := false.B
     siq_sas(siq_enq_ptr) := false.B
-    ptrIncr(siq_enq_ptr, vParams.vsiqEntries)
+    ptrIncr(siq_enq_ptr, vParams.memoryQueueDepth)
     siq_valids(siq_enq_ptr) := true.B
   }
   when (siq_sss_fire) {
-    ptrIncr(siq_sss_ptr, vParams.vsiqEntries)
+    ptrIncr(siq_sss_ptr, vParams.memoryQueueDepth)
     siq_sss(siq_sss_ptr) := true.B
   }
   when (siq_sas_fire) {
-    ptrIncr(siq_sas_ptr, vParams.vsiqEntries)
+    ptrIncr(siq_sas_ptr, vParams.memoryQueueDepth)
     siq_sas(siq_sas_ptr) := true.B
   }
   when (siq_deq_fire) {
-    ptrIncr(siq_deq_ptr, vParams.vsiqEntries)
+    ptrIncr(siq_deq_ptr, vParams.memoryQueueDepth)
     siq_valids(siq_deq_ptr) := false.B
     assert(siq_sas(siq_deq_ptr) || (siq_sas_fire && siq_sas_ptr === siq_deq_ptr))
   }
@@ -227,67 +209,16 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
 
   when (liq_lss_fire) { siq.foreach(_.ld_dep_mask(liq_lss_ptr) := false.B) }
   when (siq_deq_fire) { liq.foreach { entry =>
-    entry.st_dep_mask(siq_deq_ptr) := false.B
     entry.st_conflicts(siq_deq_ptr) := false.B
   } }
 
-  // Send indices/masks to las/sas
-
-  val las_older_than_sas = (liq_las_valid && !liq(liq_las_ptr).st_dep_mask(siq_sas_ptr)) || !siq_sas_valid
-  val maskindex_load    = liq_las_valid &&  las_older_than_sas && !liq(liq_las_ptr).op.fast_sg
-  val maskindex_store   = siq_sas_valid && !las_older_than_sas && !siq(siq_sas_ptr).op.fast_sg
-  val maskindex_gather  = liq_las_valid &&  las_older_than_sas &&  liq(liq_las_ptr).op.fast_sg
-  val maskindex_scatter = siq_sas_valid && !las_older_than_sas &&  siq(siq_sas_ptr).op.fast_sg
-  las.io.maskindex.index := io.vu.index_data.asUInt
-  sas.io.maskindex.index := io.vu.index_data.asUInt
-  las.io.maskindex.mask := io.vu.mask_data(0)
-  sas.io.maskindex.mask := io.vu.mask_data(0)
-  io.vu.mask_pop.valid := false.B
-  io.vu.mask_pop.bits.head := 0.U
-  io.vu.mask_pop.bits.tail := 1.U
-  io.vu.index_pop.valid := false.B
-  io.vu.index_pop.bits.head := 0.U
-  io.vu.index_pop.bits.tail := 1.U
-
-  when (maskindex_load) {
-    io.vu.mask_pop.valid := las.io.maskindex.needs_mask && las.io.maskindex.ready
-    io.vu.index_pop.valid := las.io.maskindex.needs_index && las.io.maskindex.ready
-    io.vu.index_pop.bits.tail := 1.U << las.io.maskindex.eew
-  }
-  when (maskindex_store) {
-    io.vu.mask_pop.valid := sas.io.maskindex.needs_mask && sas.io.maskindex.ready
-    io.vu.index_pop.valid := sas.io.maskindex.needs_index && sas.io.maskindex.ready
-    io.vu.index_pop.bits.tail := 1.U << sas.io.maskindex.eew
-  }
-
-  // scatter/gather paths
-  sgas.foreach { sgas =>
-    sgas.io.index_pop.ready := false.B
-    sgas.io.mask_pop.ready := false.B
-    when (maskindex_gather || maskindex_scatter) {
-      io.vu.mask_pop <> sgas.io.mask_pop
-      io.vu.index_pop <> sgas.io.index_pop
-    }
-    sgas.io.index_data := io.vu.index_data
-    sgas.io.mask_data := io.vu.mask_data
-    sgas.io.valid := maskindex_gather || maskindex_scatter
-    sgas.io.lsiq_id := Mux(maskindex_gather, liq_las_ptr, siq_sas_ptr)
-    sgas.io.op := Mux(maskindex_gather, liq(liq_las_ptr).op, siq(siq_sas_ptr).op)
-    sgas.io.req <> io.sgmem.get.req
-    sgas.io.resp <> io.sgmem.get.resp
-  }
-
-  las.io.maskindex.valid :=  maskindex_load && (io.vu.mask_pop.ready || !las.io.maskindex.needs_mask) && (io.vu.index_pop.ready || !las.io.maskindex.needs_index)
-  sas.io.maskindex.valid := !maskindex_load && (io.vu.mask_pop.ready || !sas.io.maskindex.needs_mask) && (io.vu.index_pop.ready || !sas.io.maskindex.needs_index)
-
   // Load Addr Sequencing
   val las_order_block = liq(liq_las_ptr).st_conflicts.asUInt.orR
-  las.io.valid := liq_las_valid && !las_order_block && !liq(liq_las_ptr).op.fast_sg
+  las.io.valid := liq_las_valid && !las_order_block
   las.io.lsiq_id := liq_las_ptr
   las.io.op := liq(liq_las_ptr).op
-  las.io.range.foreach(_ := liq(liq_las_ptr).range.get)
-  liq_las_fire := Mux(liq(liq_las_ptr).op.fast_sg,
-    sgas.map(_.io.done && maskindex_gather).getOrElse(false.B), las.io.done)
+  las.io.range := liq(liq_las_ptr).range
+  liq_las_fire := las.io.done
 
   las.io.tag <> lifq.io.reserve
   las.io.out.ready := lifq.io.reserve.valid
@@ -309,16 +240,6 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   lcu.io.push_data := lifq.io.deq_data.asTypeOf(Vec(mLenB, UInt(8.W)))
   lifq.io.deq.ready := lcu.io.push.ready
 
-  sgas.foreach { sgas =>
-    sgas.io.load_resp.ready := false.B
-    when (maskindex_gather && !lifq.io.busy) {
-      sgas.io.load_resp.ready := lcu.io.push.ready
-      lcu.io.push.valid := sgas.io.load_resp.valid
-      lcu.io.push.bits := sgas.io.load_resp.bits
-      lcu.io.push_data := sgas.io.load_data
-    }
-  }
-
   // Load segment sequencing
   lss.io.valid := liq_lss_valid
   lss.io.op := liq(liq_lss_ptr).op
@@ -339,11 +260,11 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
 
   // Store address sequencing
   val sas_order_block = siq(siq_sas_ptr).ld_dep_mask.asUInt.orR
-  sas.io.valid := siq_sas_valid && !sas_order_block && !siq(siq_sas_ptr).op.fast_sg
+  sas.io.valid := siq_sas_valid && !sas_order_block
   sas.io.lsiq_id := siq_sas_ptr
   sas.io.op := siq(siq_sas_ptr).op
-  sas.io.range.foreach(_ := siq(siq_sas_ptr).range.get)
-  siq_sas_fire := Mux(siq(siq_sas_ptr).op.fast_sg, sgas.map(_.io.done && maskindex_scatter).getOrElse(false.B), sas.io.done)
+  sas.io.range := siq(siq_sas_ptr).range
+  siq_sas_fire := sas.io.done
 
   val store_req_q = Module(new DCEQueue(new Bundle {
     val sifq = new IFQEntry
@@ -368,7 +289,7 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   store_req.valid := store_req_q.io.deq.valid && !store_req_q.io.deq.bits.sifq.masked && scu.io.pop.ready && sifq.io.enq.ready
   store_req_q.io.deq.ready := sifq.io.enq.ready && scu.io.pop.ready && (store_req_q.io.deq.bits.sifq.masked || store_req.ready)
 
-  val store_rob = Module(new ReorderBuffer(Bool(), vParams.vsifqEntries))
+  val store_rob = Module(new ReorderBuffer(Bool(), vParams.evu.hblSources))
   sas.io.tag <> store_rob.io.reserve
   store_rob.io.reserve.ready := sas.io.req.fire
 
@@ -387,16 +308,6 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
     }
   }
 
-  sgas.foreach { sgas =>
-    sgas.io.store_pop.ready := false.B
-    sgas.io.store_data := scu.io.pop_data.map(_.data)
-    when (maskindex_scatter && !store_rob.io.busy && !store_req_q.io.deq.valid) {
-      sgas.io.store_pop.ready := scu.io.pop.ready
-      scu.io.pop.valid := sgas.io.store_pop.valid
-      scu.io.pop.bits := sgas.io.store_pop.bits
-    }
-  }
-
   store_rob.io.push.valid := io.dmem.store_ack.valid
   store_rob.io.push.bits.tag := io.dmem.store_ack.bits.tag
   store_rob.io.push.bits.data := DontCare
@@ -406,10 +317,6 @@ class VectorMemUnit(sgSize: Option[BigInt] = None)(implicit p: Parameters) exten
   store_rob.io.deq.ready := !sifq.io.deq.bits.masked && sifq.io.deq.valid
   when (store_rob.io.deq.valid) { assert(sifq.io.deq.valid) }
   siq_deq_fire := sifq.io.deq.fire && sifq.io.deq.bits.last
-
-  sgas.foreach { sgas =>
-    when (maskindex_scatter && sgas.io.valid && sgas.io.done) { siq_deq_fire := true.B }
-  }
 
   // The store-data sequencer releases its VAT before memory has acknowledged
   // all beats. Keep the architectural completion tied to the final ordered Ack.

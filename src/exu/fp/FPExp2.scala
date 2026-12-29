@@ -46,6 +46,4 @@ class VFExp2FU(implicit p: Parameters) extends PipelinedFunctionalUnit(VFExp2Fac
   io.set_fflags.bits := flags.reduce(_ | _)
   io.stall := false.B
   io.set_vxsat := false.B
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 }

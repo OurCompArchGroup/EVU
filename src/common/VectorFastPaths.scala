@@ -5,11 +5,11 @@ import chisel3.util._
 import freechips.rocketchip.util._
 
 object VectorFastPaths extends HasVectorConsts {
-  def alignedSlide(inst: VectorIssueInst, datapath: Int, enabled: Boolean): Bool = {
+  def alignedSlide(inst: VectorIssueInst, datapath: Int): Bool = {
     val offset = Mux(inst.funct3 === OPIVX, inst.rs1_data, inst.imm5)
     val byteBits = log2Ceil(datapath / 8)
     val up = inst.opif6 === OPIFunct6.slideup
-    enabled.B && !inst.vmu && inst.funct3.isOneOf(OPIVI, OPIVX) &&
+    !inst.vmu && inst.funct3.isOneOf(OPIVI, OPIVX) &&
       inst.opif6.isOneOf(OPIFunct6.slideup, OPIFunct6.slidedown) &&
       inst.vm && inst.vstart === 0.U && inst.vconfig.vl =/= 0.U &&
       inst.vconfig.vtype.vsew <= 2.U &&
@@ -25,17 +25,17 @@ object VectorFastPaths extends HasVectorConsts {
   // compares the tree result with its scalar seed on the following edge.
   def minMaxLatency(datapath: Int): Int = 1 + minMaxTreeDepth(datapath)
 
-  def singleGroupMinMaxInstruction(inst: VectorIssueInst, datapath: Int, enabled: Boolean): Bool =
-    enabled.B && !inst.vmu && inst.funct3 === OPFVV &&
+  def singleGroupMinMaxInstruction(inst: VectorIssueInst, datapath: Int): Bool =
+    !inst.vmu && inst.funct3 === OPFVV &&
       inst.opff6.isOneOf(OPFFunct6.fredmin, OPFFunct6.fredmax) &&
       inst.vm && inst.vstart === 0.U && inst.vconfig.vtype.vsew === 2.U &&
       inst.vconfig.vl === (datapath / 32).U && inst.vconfig.vl <= inst.vconfig.vtype.vlMax
 
-  def singleGroupMinMax(inst: BackendIssueInst, datapath: Int, enabled: Boolean): Bool =
-    singleGroupMinMaxInstruction(inst, datapath, enabled) && inst.reduction &&
+  def singleGroupMinMax(inst: BackendIssueInst, datapath: Int): Bool =
+    singleGroupMinMaxInstruction(inst, datapath) && inst.reduction &&
       !inst.renvm && !inst.wide_vd && !inst.wide_vs2
 
-  def singleGroupSlide(inst: VectorIssueInst, datapath: Int, enabled: Boolean): Bool = {
+  def singleGroupSlide(inst: VectorIssueInst, datapath: Int): Bool = {
     val offset = Mux(inst.funct3 === OPIVX, inst.rs1_data, inst.imm5)
     val elements = (datapath / 8).U >> inst.vconfig.vtype.vsew
     val length = inst.vconfig.vl
@@ -45,7 +45,7 @@ object VectorFastPaths extends HasVectorConsts {
     val local = offset(bits - 1, 0)
     val end = local +& length(bits, 0)
     val up = inst.opif6 === OPIFunct6.slideup
-    enabled.B && !inst.vmu && inst.funct3.isOneOf(OPIVI, OPIVX) &&
+    !inst.vmu && inst.funct3.isOneOf(OPIVI, OPIVX) &&
       inst.opif6.isOneOf(OPIFunct6.slideup, OPIFunct6.slidedown) &&
       inst.vm && inst.vstart === 0.U && length =/= 0.U &&
       inst.vconfig.vtype.vsew <= 2.U && length <= elements &&

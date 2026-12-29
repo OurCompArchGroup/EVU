@@ -57,32 +57,27 @@ case class XSAIVectorCoreParams(vectorLength: Int, memoryWidth: Int) extends Cor
   override def vMemDataBits = memoryWidth
 }
 
-case class XSAIVectorTileParams(
-    core: CoreParams,
-    hartId: Int = 0,
-    icache: Option[ICacheParams] = None,
-    dcache: Option[DCacheParams] = None,
-    btb: Option[BTBParams] = None,
-    beuAddr: Option[BigInt] = None,
-    blockerCtrlAddr: Option[BigInt] = None,
-    name: Option[String] = Some("xsai-evu"),
-    clockSinkParams: ClockSinkParameters = ClockSinkParameters()
-) extends TileParams
+private case class XSAIVectorTileParams(core: CoreParams) extends TileParams {
+  val hartId = 0
+  val icache = None
+  val dcache = None
+  val btb = None
+  val beuAddr = None
+  val blockerCtrlAddr = None
+  val name = Some("xsai-evu")
+  val clockSinkParams = ClockSinkParameters()
+}
 
 object EvuVectorParameters {
   def apply(
       base: Parameters,
-      vectorLength: Int,
-      datapathWidth: Int,
-      memoryWidth: Int,
-      params: VectorParams = VectorParams.lgvParams
+      params: VectorParams
   ): Parameters = {
-    require(datapathWidth > 0 && vectorLength >= datapathWidth && vectorLength % datapathWidth == 0 &&
-      chisel3.util.isPow2(vectorLength / datapathWidth))
-    require(memoryWidth > 0 && datapathWidth >= memoryWidth && datapathWidth % memoryWidth == 0)
+    val vectorLength = params.evu.vlenBits
+    val memoryWidth = params.mLen
     base.alterPartial {
       case TileKey => XSAIVectorTileParams(XSAIVectorCoreParams(vectorLength, memoryWidth))
-      case VectorParamsKey => params.copy(dLen = datapathWidth, mLen = memoryWidth)
+      case VectorParamsKey => params
     }
   }
 }

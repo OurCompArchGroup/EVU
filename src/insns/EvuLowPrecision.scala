@@ -69,9 +69,4 @@ object EvuLowPrecision {
   def bf16Conversion(f6: UInt, rs1: UInt): Bool = selected(f6, rs1, _.isBf16Conversion)
   def sourceEew(f6: UInt, rs1: UInt): UInt = field(f6, rs1, e => log2Ceil(e.sourceBits.max(8) / 8))
   def destinationEew(f6: UInt, rs1: UInt): UInt = field(f6, rs1, e => log2Ceil(e.destinationBits.max(8) / 8))
-  def encode(cmd: EvuCommand): UInt = Mux1H(entries.map { e =>
-    val source1 = e.subop.map(_.U(5.W)).getOrElse(cmd.vs1)
-    (cmd.opcode === e.opcode.U) -> Cat(e.funct6.U(6.W), true.B,
-      cmd.vs2, source1, VectorConsts.OPIVV, cmd.vd, VectorConsts.opcVector)
-  })
 }

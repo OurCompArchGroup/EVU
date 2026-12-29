@@ -24,7 +24,6 @@ class EvuMemoryTagRouterSpec extends AnyFlatSpec with ChiselScalatestTester with
     dut.io.client.req.bits.addr.poke(0.U)
     dut.io.client.req.bits.data.poke(0.U)
     dut.io.client.req.bits.mask.poke(0.U)
-    dut.io.client.req.bits.bytes.poke(64.U)
     dut.io.client.req.bits.fullLineData.poke(false.B)
     dut.io.client.req.bits.write.poke(false.B)
     dut.io.client.req.bits.tag.poke(0.U)

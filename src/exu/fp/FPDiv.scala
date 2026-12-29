@@ -130,7 +130,6 @@ class VFREC7(implicit p: Parameters) extends FPUModule()(p) {
   io.exc := nv ## dz ## of ## false.B ## nx
 }
 
-
 class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
   val io = IO(new Bundle {
     val rvs2_input = Input(UInt(64.W))
@@ -161,7 +160,6 @@ class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
   def count_leading_zeros(in: UInt): UInt = {
     PriorityEncoder(Reverse(in))
   }
-
 
   val rvs2_bits = io.rvs2_input
   val fTypes = Seq(FType.H, FType.S)
@@ -226,25 +224,12 @@ class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
 }
 
 case object FPDivSqrtFactory extends FunctionalUnitFactory {
-  def insns = Seq(
-    FDIV.VV, FDIV.VF,
-    FRDIV.VF,
-    FSQRT_V,
-    FRSQRT7_V,
-    FREC7_V,
-    FCLASS_V
-  ).map(_.restrictSEW(1, 2)).flatten.map(_.elementWise.iterative)
-
-  def generate(implicit p: Parameters) = new FPDivSqrt()(p)
-}
-
-case object SIMDFPDivSqrtFactory extends FunctionalUnitFactory {
   private val arithmetic = Seq(FDIV.VV, FDIV.VF, FRDIV.VF, FSQRT_V)
   def insns = arithmetic.flatMap(_.restrictSEW(2)).map(_.iterative) ++
     arithmetic.flatMap(_.restrictSEW(1)).map(_.elementWise.iterative) ++
     Seq(FRSQRT7_V, FREC7_V, FCLASS_V).flatMap(_.restrictSEW(1, 2)).map(_.elementWise.iterative)
 
-  def generate(implicit p: Parameters) = new FPDivSqrt(parallelFp32 = true)
+  def generate(implicit p: Parameters) = new FPDivSqrt
 }
 
 /** Round a HardFloat quotient/root directly to its original IEEE format. The
@@ -315,12 +300,12 @@ private[exu] class DivRoundIEEE(ft: FType) extends Module {
   io.flags := Cat(save(io.invalid), save(io.divideByZero), overflow, underflow, overflow || (finite && lost))
 }
 
-class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
+class FPDivSqrt(implicit p: Parameters)
     extends IterativeFunctionalUnit()(p) with HasFPUParameters {
-  val supported_insns = if (parallelFp32) SIMDFPDivSqrtFactory.insns else FPDivSqrtFactory.insns
+  val supported_insns = FPDivSqrtFactory.insns
   io.set_vxsat := false.B
 
-  val fTypes = if (parallelFp32) Seq(FType.H) else Seq(FType.S, FType.H)
+  val fTypes = Seq(FType.H)
 
   val ctrl = new VectorDecoder(
     op,
@@ -334,8 +319,8 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
 
   // The issue register can prepare the next group while the iterator owns
   // the current one. Both destinations must stay visible to the scoreboard.
-  val waitingHazard = Option.when(parallelFp32)(IO(Output(Valid(new PipeHazard))))
-  val running = if (parallelFp32) RegInit(false.B) else false.B
+  val waitingHazard = IO(Output(Valid(new PipeHazard)))
+  val running = RegInit(false.B)
   val launch = WireInit(false.B)
   val resultMask = WireDefault(UInt(dLenB.W), op.wmask)
   val resultTail = WireInit(op.tail)
@@ -359,12 +344,12 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
     Cat(bits(31), Mux(exp.orR, Cat(regular, frac), Cat(subExp, subFrac)))
   }
 
-  val wideOperation = parallelFp32.B && op.rvs2_eew === 2.U &&
+  val wideOperation = op.rvs2_eew === 2.U &&
     (div_op || (op.opff6 === OPFFunct6.funary1 && op.rs1 === 0.U))
   val wideReady = WireInit(false.B)
   val wideData = WireInit(0.U(dLen.W))
   val wideFlags = WireInit(0.U(5.W))
-  if (parallelFp32) {
+  locally {
     val laneCount = dLen / 32
     val finished = RegInit(VecInit.fill(laneCount)(false.B))
     val results = Reg(Vec(laneCount, UInt(32.W)))
@@ -383,9 +368,9 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
       resultMask := mask
       resultTail := tail
     }
-    waitingHazard.get.valid := running && valid
-    waitingHazard.get.bits.vat := op.vat
-    waitingHazard.get.bits.eg := op.wvd_eg
+    waitingHazard.valid := running && valid
+    waitingHazard.bits.vat := op.vat
+    waitingHazard.bits.eg := op.wvd_eg
     val active = VecInit((0 until laneCount).map(lane => mask(4 * lane)))
     val preparedSqrt = RegEnable(!div_op, iss_fire_pipe && wideOperation)
     for (lane <- 0 until laneCount) {
@@ -491,8 +476,6 @@ class FPDivSqrt(parallelFp32: Boolean = false)(implicit p: Parameters)
   io.set_fflags.valid := io.write.fire && (wideReturn || !vfclass_inst)
   io.set_fflags.bits := Mux(wideReturn, wideFlags, flags)
 
-  io.scalar_write.valid := false.B
-  io.scalar_write.bits := DontCare
 
   io.acc := false.B
   io.tail := resultTail

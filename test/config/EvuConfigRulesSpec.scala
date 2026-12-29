@@ -6,6 +6,8 @@ import chiseltest.simulator.TreadleBackendAnnotation
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import xiangshan.evu._
+import xiangshan.evu.common.VectorParams
+import xiangshan.evu.exu.{FPLowpConvertFactory, FPMatrixBlockDotFactory, FPPackedE4M3ProductFactory}
 
 class EvuConfigRulesHarness extends Module {
   val ep = EvuParams()
@@ -74,13 +76,24 @@ class EvuConfigRulesSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
 
   it should "advertise matrix formats and packed multiplication only in the corresponding profiles" in {
     val base = EvuParams(enable = true)
-    val matrix = base.copy(matrixOperandFormats = true)
-    val packed = matrix.copy(packedE4M3Product = true)
+    val matrix = base.copy(profile = EvuProfile.Matrix)
+    val packed = base.copy(profile = EvuProfile.Packed)
+    assertThrows[IllegalArgumentException] { matrix.copy(vlenBits = 2048) }
+    assertThrows[IllegalArgumentException] { area.EvuSynthesisConfig.parseProfile(List("--matrix", "--packed")) }
     for ((p, matrixEnabled, packedEnabled) <- Seq(
       (base, false, false), (matrix, true, false), (packed, true, true))) {
       val caps = EvuCSRs.capabilityValue(p)
       caps.testBit(36) shouldBe matrixEnabled
+      caps.testBit(39) shouldBe matrixEnabled
+      caps.testBit(40) shouldBe matrixEnabled
       caps.testBit(37) shouldBe packedEnabled
+      val paths = VectorParams(p).issuePaths
+      paths.map(_.name).distinct.size shouldBe 8
+      paths.size shouldBe 8
+      val units = paths.flatMap(_.fus)
+      units.collect { case FPLowpConvertFactory(enabled) => enabled } shouldBe Seq(matrixEnabled)
+      units.count(_ == FPMatrixBlockDotFactory) shouldBe (if (matrixEnabled) 1 else 0)
+      units.count(_ == FPPackedE4M3ProductFactory) shouldBe (if (packedEnabled) 1 else 0)
     }
   }
 }

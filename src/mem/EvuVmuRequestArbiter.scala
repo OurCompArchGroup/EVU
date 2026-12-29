@@ -27,7 +27,7 @@ class EvuVmuRequestArbiter extends Module {
   * requests wait. Keep the winning row one-hot through the line data mux.
   */
 class EvuVmuLineArbiter(p: EvuParams) extends Module {
-  private val n = p.maxMemOutstanding
+  private val n = p.hblSources
   val io = IO(new Bundle {
     val in = Vec(n, Flipped(Decoupled(new EvuLineMemoryRequest(p))))
     val prepared = Input(Vec(n, Bool()))

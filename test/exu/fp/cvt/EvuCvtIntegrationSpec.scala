@@ -16,8 +16,8 @@ import xiangshan.evu.backend.VrfPerf
 import scala.collection.mutable
 
 /** External instruction decoder and the real Saturn backend, VRF and memory path.
-  * PC supplies a test job identity after decoding; no arithmetic or VRF access is
-  * implemented by this shell. Completion is backend completion, not scalar ROB retirement.
+  * The production table allocates execution tags. PC carries the test label;
+  * observe physical completion before the table orders results for retirement.
   */
 class EvuCvtIntegrationShell(val ep: EvuParams)(implicit p: Parameters) extends LazyModule {
   val visibility = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1("cvt-test")))))
@@ -33,7 +33,7 @@ class EvuCvtIntegrationShellImp(outer: EvuCvtIntegrationShell)(implicit p: Param
   val ep = outer.ep
   val io = IO(new Bundle {
     val command = Flipped(Decoupled(new EvuDispatchRequest(ep)))
-    val completion = Decoupled(new EvuCompletion(ep))
+    val completion = Decoupled(new EvuCommandResult(ep))
     val memory = new EvuMemoryIO(ep)
     val flush = Input(Bool())
     val vstart = Input(UInt(log2Ceil(ep.vlenBits + 1).W))
@@ -50,9 +50,38 @@ class EvuCvtIntegrationShellImp(outer: EvuCvtIntegrationShell)(implicit p: Param
   }))
   dispatch.io.in <> io.command
   dispatch.io.flush := io.flush
-  backend.io.command <> dispatch.io.out
-  backend.io.command.bits.jobId := dispatch.io.out.bits.pc(log2Ceil(ep.commandDepth) + 1, 2)
-  io.completion <> backend.io.completion
+  val table = Module(new EvuCommandTable(ep))
+  val epoch = RegInit(0.U(2.W))
+  when(io.flush) { epoch := epoch + 1.U }
+  table.io.flush := io.flush
+  val cmd = backend.io.command
+  cmd.valid := dispatch.io.out.valid && table.io.allocate.ready
+  dispatch.io.out.ready := cmd.ready && table.io.allocate.ready
+  cmd.bits := dispatch.io.out.bits
+  cmd.bits.jobId := table.io.nextId
+  cmd.bits.epoch := epoch
+  table.io.allocate.valid := cmd.fire
+  table.io.allocate.bits.pc := cmd.bits.pc
+  table.io.allocate.bits.vd := cmd.bits.vd
+  table.io.allocate.bits.opcode := cmd.bits.opcode
+  table.io.allocate.bits.epoch := epoch
+  backend.io.commandHead := table.io.scheduleHead
+  backend.io.commandTail := table.io.nextId
+  backend.io.commandEpoch := epoch
+  table.io.scheduleRelease := backend.io.scheduleRelease
+  table.io.completion.ready := true.B
+  backend.io.reportHead.get.valid := table.io.busy && !table.io.completed(table.io.head)
+  backend.io.reportHead.get.bits := table.io.head
+  // Both observers must accept the same physical result, including immediate errors.
+  val done = backend.io.completion
+  table.io.traceId.get := done.bits.jobId
+  backend.io.tracePc.get := table.io.tracePc.get
+  table.io.result.valid := done.valid && io.completion.ready
+  table.io.result.bits := done.bits
+  done.ready := table.io.result.ready && io.completion.ready
+  io.completion.valid := done.valid && table.io.result.ready
+  io.completion.bits := done.bits
+  io.completion.bits.jobId := table.io.tracePc.get(log2Ceil(ep.commandDepth) + 1, 2)
   io.memory <> backend.io.memory
   io.vrf := backend.io.debugVrf.get
   io.perf := backend.io.vrfPerf
@@ -131,10 +160,7 @@ class EvuCvtIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester with 
       case freechips.rocketchip.tile.MaxHartIdBits => 1
       case freechips.rocketchip.rocket.PgLevels => 3
     }
-    val profile = sys.env.getOrElse("EVU_CVT_FORWARDING_PROFILE", "compact")
-    require(Set("compact", "base")(profile), s"Unknown forwarding profile: $profile")
-    val ep = EvuParams(enable = true, enableDifftest = true,
-      extendedResultForwarding = profile == "compact", shortResultForwarding = profile == "compact")
+    val ep = EvuParams(enable = true, enableDifftest = true)
     test(LazyModule(new EvuCvtIntegrationShell(ep)).module)
       .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
         dut.clock.setTimeout(200000)
@@ -197,8 +223,9 @@ class EvuCvtIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester with 
             val c = dut.io.completion.bits
             val job = c.jobId.peek().litValue.toInt
             assert(!completed.contains(job), s"duplicate completion job=$job cycle=$cycles")
-            completed(job) = Completion(c.fflags.peek().litValue.toInt,
-              c.exception.peek().litToBoolean, c.cause.peek().litValue.toInt, c.vxsat.peek().litToBoolean)
+            val result = c.outcome
+            completed(job) = Completion(result.fflags.peek().litValue.toInt,
+              result.exception.peek().litToBoolean, result.cause.peek().litValue.toInt, result.vxsat.peek().litToBoolean)
             completionOrder += job
           }
           dut.clock.step()
@@ -566,7 +593,7 @@ class EvuCvtIntegrationSpec extends AnyFlatSpec with ChiselScalatestTester with 
         checkReg(8, (sentinel & ~mask(32)) | 0x7fc00000, "sqrt invalid and tail")
         completionOrder.size shouldBe (commands - 2)
         assert(scenarios >= 180 && comparisons > 90000 && requests > 0)
-        println(s"EVU_CVT_INTEGRATION_PASS operations=${ops.size} scenarios=$scenarios byteComparisons=$comparisons commands=$commands memoryRequests=$requests cycles=$cycles forwarding=$profile")
+        println(s"EVU_CVT_INTEGRATION_PASS operations=${ops.size} scenarios=$scenarios byteComparisons=$comparisons commands=$commands memoryRequests=$requests cycles=$cycles forwarding=committed_rows")
       }
   }
 }
