@@ -38,10 +38,10 @@ private[frontend] object RvvDecode {
     val gather = (vv || vi || vx) && f === 12.U
     val widen = ((mv || mx) && ops(48, 49, 50, 51, 59) ||
       fv && f === 18.U && a.isOneOf(12.U,13.U)) && sew < 2.U
-    val narrow = (vi && ops(44, 47) || fv && f === 18.U && a.isOneOf(20.U,29.U)) && sew < 2.U
+    val narrow = (vi && ops(44, 47) || fv && f === 18.U && a.isOneOf(20.U,21.U,29.U)) && sew < 2.U
     val extend = mv && f === 18.U && a.isOneOf(6.U, 7.U) && sew =/= 0.U
     val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
-      f === 18.U && sew === 2.U && a.isOneOf(1.U, 3.U, 7.U))
+      f === 18.U && sew === 2.U && a.isOneOf(0.U, 1.U, 2.U, 3.U, 6.U, 7.U))
     val fp = (fv || vf) && ops(0, 2, 4, 6, 8, 9, 10, 32, 36, 44) || vf && f === 33.U
     val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && half)))
     val selected = logic || arithmetic || shift || product || compare || move || reduce || slide || gather ||

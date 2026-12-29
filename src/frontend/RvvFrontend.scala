@@ -158,11 +158,16 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   val extOK = VectorExtension.decode(u, ext, r.half) && r.extension && r.fs
   val opOK = RvvDecode(u, r.half, r.frm) && (!u.isOpf || r.fs)
   io.issue := Mux(custom, ext, u)
-  // vfcvt.rtz.x.f.v uses the same signed word converter, with a local
-  // rounding override. Preserve the original word for illegal instruction tval.
-  when(u.opcode === opcVector && f3 === OPFVV && u.funct6 === 18.U && a === 7.U) {
-    io.issue.bits := Cat(w(31,20), 1.U(5.W), w(14,0))
-    io.issue.rm := 1.U
+  // Static rounding variants share the dynamic converter. Keep the original
+  // instruction for trap tval and never write a temporary mode into frm.
+  when(u.opcode === opcVector && f3 === OPFVV && u.funct6 === 18.U) {
+    when(a === 6.U || a === 7.U) {
+      io.issue.bits := Cat(w(31,20), 0.U(4.W), a(0), w(14,0))
+      io.issue.rm := hardfloat.consts.round_minMag
+    }.elsewhen(a === 21.U) {
+      io.issue.bits := Cat(w(31,20), 20.U(5.W), w(14,0))
+      io.issue.rm := hardfloat.consts.round_odd
+    }
   }
   val single = u.opcode === opcVector && u.funct6 === 16.U && u.vm && !state.start.orR &&
     (!u.isOpf || (r.fs && r.frm <= 4.U && (u.sew === 2.U || (u.sew === 1.U && r.half))))

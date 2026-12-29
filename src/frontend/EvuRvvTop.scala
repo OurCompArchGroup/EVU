@@ -20,6 +20,9 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
     val response = Decoupled(new RvvResponse)
     val state = Output(new RvvState)
     val dmem = new VectorMemIO
+    // Stop admission immediately. Keep accepting responses until !busy;
+    // local faults and already accepted memory walks must still make progress.
+    val drain = Input(Bool())
     val busy = Output(Bool())
     val row = Option.when(vParams.debugVrf)(Input(UInt(log2Ceil(egsTotal).W)))
     val data = Option.when(vParams.debugVrf)(Output(UInt(dLen.W)))
@@ -54,7 +57,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
       (VectorExtension.privateTag(front.io.issue) || front.io.issue.scalarVrfSource))
   }
   // Do not resample a non-zero vstart or old CSR value on a younger request.
-  val allowed = !local && Mux(run, !full && (!pending || !state.start.orR), !pending)
+  val allowed = !io.drain && !local && Mux(run, !full && (!pending || !state.start.orR), !pending)
   io.request.ready := allowed && (!run || engine.io.issue.ready)
   walk.io.start.valid := io.request.fire && front.io.walk
   walk.io.start.bits := front.io.issue
@@ -121,6 +124,10 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
     }
   }
   io.busy := pending || local || engine.io.busy
+  when(io.drain) {
+    assert(!io.request.fire && (!engine.io.issue.fire || walk.io.busy))
+    when(!io.busy) { assert(!io.response.valid && !scalar.io.busy && !walk.io.busy) }
+  }
   when(retire) { head := head + 1.U }
   assert(!(pending && local && !walk.io.busy))
 }
