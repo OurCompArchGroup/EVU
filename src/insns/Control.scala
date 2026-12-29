@@ -85,7 +85,8 @@ object MULSub            extends XDefaultInstructionField
 // FPFMA control
 object FPAdd             extends XDefaultInstructionField
 object FPMul             extends XDefaultInstructionField
-object FPSwapVdV2        extends XDefaultInstructionField
+object FmaVdMultiplicand extends NDefaultInstructionField
+object FPReverseDiv      extends NDefaultInstructionField
 object FPFMACmd          extends XDefaultInstructionField { override val width = 2 }
 
 // FPComp control

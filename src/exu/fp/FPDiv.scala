@@ -310,7 +310,7 @@ class FPDivSqrt(implicit p: Parameters)
   val ctrl = new VectorDecoder(
     op,
     supported_insns,
-    Seq(FPSwapVdV2))
+    Seq(FPReverseDiv))
 
   val div_op = op.opff6.isOneOf(OPFFunct6.fdiv, OPFFunct6.frdiv)
 
@@ -381,8 +381,8 @@ class FPDivSqrt(implicit p: Parameters)
       val start = iss_fire_pipe && wideOperation && op.wmask(4 * lane)
       divider.io.inValid := launch && op.wmask(4 * lane)
       divider.io.sqrtOp := preparedSqrt
-      divider.io.a := RegEnable(Mux(ctrl.bool(FPSwapVdV2) && div_op, source1, source2), start)
-      divider.io.b := RegEnable(Mux(ctrl.bool(FPSwapVdV2) || !div_op, source2, source1), start)
+      divider.io.a := RegEnable(Mux(ctrl.bool(FPReverseDiv) && div_op, source1, source2), start)
+      divider.io.b := RegEnable(Mux(ctrl.bool(FPReverseDiv) || !div_op, source2, source1), start)
       divider.io.roundingMode := op.frm
       when(divider.io.inValid) { assert(divider.io.inReady) }
       val round = Module(new DivRoundIEEE(FType.S))
@@ -417,8 +417,8 @@ class FPDivSqrt(implicit p: Parameters)
     val recvs1 = ft.recode(rvs1_bits)
     val recvs2 = ft.recode(rvs2_bits)
     scalarDivider.io.inValid := RegNext(prepare, false.B)
-    scalarDivider.io.a := RegEnable(Mux(ctrl.bool(FPSwapVdV2) && div_op, recvs1, recvs2), prepare)
-    scalarDivider.io.b := RegEnable(Mux(ctrl.bool(FPSwapVdV2) || !div_op, recvs2, recvs1), prepare)
+    scalarDivider.io.a := RegEnable(Mux(ctrl.bool(FPReverseDiv) && div_op, recvs1, recvs2), prepare)
+    scalarDivider.io.b := RegEnable(Mux(ctrl.bool(FPReverseDiv) || !div_op, recvs2, recvs1), prepare)
     scalarDivider.io.roundingMode := op.frm
     scalarDivider.io.sqrtOp := !div_op
     when(scalarDivider.io.inValid) { assert(scalarDivider.io.inReady) }

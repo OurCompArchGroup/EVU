@@ -244,8 +244,8 @@ case object FPFMAFactory extends FunctionalUnitFactory {
   val normalLatency = arithmeticDepth + 1
   val packLatency = arithmeticDepth + FPLowpConvertFactory.packLatency
   require(normalLatency < packLatency && packLatency <= (1 << PipelineStagesMinus1.width))
-  def arithmetic = Seq(FADD.VV, FADD.VF, FSUB.VV, FSUB.VF, FMUL.VV, FMUL.VF,
-    FMACC.VV, FMACC.VF, FREDUSUM.VV, FREDOSUM.VV)
+  def arithmetic = (Seq(FADD, FSUB, FMUL, FMADD, FNMADD, FMSUB, FNMSUB, FMACC, FNMACC, FMSAC, FNMSAC)
+    .flatMap(op => Seq(op.VV, op.VF)) ++ Seq(FRSUB.VF, FREDUSUM.VV, FREDOSUM.VV))
     .flatMap(_.restrictSEW(1, 2)).map(_.pipelined(normalLatency))
   def insns = arithmetic :+ xiangshan.evu.EvuBlock.instruction(true).pipelined(packLatency)
   def generate(implicit p: Parameters) = new FPFMAPipe
@@ -262,7 +262,7 @@ class FPFMAPipe(implicit p: Parameters)
 
   // Decode alongside the operand registers. A bubble cannot start a lane.
   private val ctrl = RegNext(Wire(new VectorDecodedControl(supported_insns, Seq(
-    FPAdd, FPMul, FPSwapVdV2, FPFMACmd))).decode(io.iss.op))
+    FPAdd, FPMul, FPFMACmd))).decode(io.iss.op))
 
   val vs1_eew = io.pipe(0).bits.rvs1_eew
   val vs2_eew = io.pipe(0).bits.rvs2_eew
@@ -283,15 +283,14 @@ class FPFMAPipe(implicit p: Parameters)
   val vec_rvs2 = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(laneCount, UInt(64.W)))
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(laneCount, UInt(64.W)))
 
-  // EvuVectorBackend emits equal-width FADD/FSUB, FMUL, FMACC and
-  // FREDUSUM/FREDOSUM. PACK is an FP32 multiply. FWCVT goes to FPConv.
+  // For fused operations the sequencer steers the register names: port 2
+  // is the multiplicand, port 3 the addend. No data swap at the lane input.
   when(io.pipe(0).valid) {
     assert(packMultiply === packing(io.pipe(0).bits))
     assert(!ctrl_widen_vs1 && !ctrl_widen_vs2, "Unexpected widening EVU FMA")
     when(packMultiply) { assert(vd_eew === 2.U) }
     .otherwise {
       assert(ctrl.bool(FPAdd) || ctrl.bool(FPMul))
-      assert(!ctrl.bool(FPSwapVdV2), "Unexpected EVU FMA operand swap")
     }
   }
   private val packProducts = Wire(Vec(laneCount, UInt(64.W)))
