@@ -11,13 +11,25 @@ import xiangshan.evu.insns.FEXP2_V
   * The three-bit format ordinal is shared by both MX directions, SCALE and DOT.
   */
 object VectorExtension {
-  private val binary = 0x13
+  // Arithmetic owns funct6 0x09. Bit 25 is vm for every lane operation.
+  // Packed layout transforms and group operations have no implicit predicate.
+  private val arithmetic = 0x09
   private val unary = 0x14
   private val quantize = 0x15
   private val expand = 0x16
   private val dot = 0x17
   private val pack = 0x18 // bit 25 is line[3]
-  def owns(word: UInt): Bool = word(6,0) === 0x0b.U && word(31,25) >= binary.U && word(31,25) <= (pack+1).U
+  def owns(word: UInt): Bool = word(6,0) === 0x0b.U && word(31,26) >= arithmetic.U && word(31,26) <= (pack >> 1).U
+
+  // Only a lowered extension may issue these internal tags. Broadcasting
+  // deliberately uses a standard arithmetic tag plus scalarVrfSource.
+  def privateTag(op: VectorIssueInst): Bool = {
+    val f = op.funct3
+    val g = op.funct6
+    EvuNative.usesDescriptor(f) || EvuBlock.amax(f, g) || EvuBlock.pack(f, g) ||
+      EvuLowPrecision.backend(f, g, op.rs1) ||
+      (f === VectorConsts.OPFVV && g === 19.U && op.rs1 === FEXP2_V.selector.U)
+  }
 
   // A format either has a dedicated lowp tag or uses a block mode. Bind the
   // former by actual format and direction, independently of the ABI 2 opcode.
@@ -45,16 +57,17 @@ object VectorExtension {
     val arg = in.rs1
     val vl = in.vconfig.vl
     val t = in.vconfig.vtype
-    val exp = group === unary.U && sub === 3.U && arg < 2.U
-    val masked = exp && arg(0)
+    val lane = in.funct6 === arithmetic.U
+    val exp = lane && sub === 3.U && arg === 0.U
+    val masked = lane && !in.vm
     val amax = group === unary.U && sub === 4.U && arg < 4.U
     val line = group(6,1) === (pack >> 1).U
     val index = Cat(group(0), sub)
     val scale = group === unary.U && sub === 2.U && arg < 4.U
     val scaled = group.isOneOf(quantize.U, expand.U)
-    val binaryOp = group === binary.U && sub < 3.U
+    val binaryOp = lane && sub < 3.U
     // Post-reduction broadcast reads vS1[0]. It is not a scalar FP register.
-    val broadcast = group === binary.U && sub >= 4.U
+    val broadcast = lane && sub >= 4.U
     val twoSources = binaryOp || broadcast || scaled || group === dot.U
     val tags = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
     val modes = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
@@ -101,7 +114,7 @@ object VectorExtension {
       (group === dot.U && sub < 4.U) -> (vl <= 32.U),
       (blockOp && !scale) -> (vl <= 16.U)))
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
-    val overlapOK = Mux(exp, !masked || in.rd =/= 0.U, line || broadcast || noOverlap)
+    val overlapOK = (!masked || in.rd =/= 0.U) && (exp || line || broadcast || noOverlap)
     val valid = tags.map(_._1).reduce(_ || _) || blockOp
     valid && !t.vlmul_sign && t.vlmul_mag === 0.U && (in.sew === 2.U || (exp && in.sew === 1.U)) &&
       (exp || in.vstart === 0.U) && overlapOK && (vl === 0.U || lengthOK)

@@ -41,7 +41,7 @@ private[frontend] object RvvDecode {
     val narrow = (vi && ops(44, 47) || fv && f === 18.U && a.isOneOf(20.U,29.U)) && sew < 2.U
     val extend = mv && f === 18.U && a.isOneOf(6.U, 7.U) && sew =/= 0.U
     val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
-      f === 18.U && sew === 2.U && a.isOneOf(1.U, 3.U))
+      f === 18.U && sew === 2.U && a.isOneOf(1.U, 3.U, 7.U))
     val fp = (fv || vf) && ops(0, 2, 4, 6, 8, 9, 10, 32, 36, 44) || vf && f === 33.U
     val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && half)))
     val selected = logic || arithmetic || shift || product || compare || move || reduce || slide || gather ||

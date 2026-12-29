@@ -30,26 +30,29 @@
   _evu_check \d, 32
   _evu_check \a, 32
   _evu_check \b, 32
-  .if (\sources && (\d == \a)) || ((\sources == 2) && (\d == \b))
+  .if ((\sources) && ((\d) == (\a))) || (((\sources) == 2) && ((\d) == (\b)))
     .error "EVU destination aliases a source"
   .endif
   .word ((\group) << 25) | ((\a) << 20) | ((\b) << 15) | ((\sub) << 12) | ((\d) << 7) | 0x0b
 .endm
 
-.macro evu.binary op:req, d:req, a:req, b:req
-  _evu_check \op, 3
-  _evu_word 0x13, \op, \d, \a, \b, 2
+.macro _evu_lane sub:req, d:req, a:req, b:req, masked:req, sources=0
+  _evu_check \masked, 2
+  .if (\masked) && ((\d) == 0)
+    .error "masked arithmetic cannot write v0"
+  .endif
+  _evu_word (0x13-(\masked)), \sub, \d, \a, \b, \sources
 .endm
-.macro evu.broadcast op:req, d:req, a:req, b:req
+.macro evu.binary op:req, d:req, a:req, b:req, masked=0
+  _evu_check \op, 3
+  _evu_lane \op, \d, \a, \b, \masked, 2
+.endm
+.macro evu.broadcast op:req, d:req, a:req, b:req, masked=0
   _evu_check \op, 4
-  _evu_word 0x13, (4+\op), \d, \a, \b
+  _evu_lane (4+(\op)), \d, \a, \b, \masked
 .endm
 .macro evu.exp2 d:req, a:req, masked=0
-  _evu_check \masked, 2
-  .if \masked && (\d == 0)
-    .error "masked EXP2 cannot write v0"
-  .endif
-  _evu_word 0x14, 3, \d, \a, \masked
+  _evu_lane 3, \d, \a, 0, \masked
 .endm
 .macro evu.raw format:req, d:req, a:req, decode=0
   _evu_check \format, 8
@@ -67,7 +70,7 @@
 .macro evu.mx format:req, d:req, a:req, scale:req, decode=0
   _evu_check \format, 7
   _evu_check \decode, 2
-  _evu_word (0x15+\decode), \format, \d, \a, \scale, 2
+  _evu_word (0x15+(\decode)), \format, \d, \a, \scale, 2
 .endm
 .macro evu.dot format:req, d:req, a:req, b:req
   _evu_check \format, 8
@@ -75,6 +78,6 @@
 .endm
 .macro evu.pack d:req, a:req, descriptors:req, line:req
   _evu_check \line, 16
-  _evu_word (0x18+(\line>>3)), (\line&7), \d, \a, \descriptors
+  _evu_word (0x18+((\line)>>3)), ((\line)&7), \d, \a, \descriptors
 .endm
 .endif

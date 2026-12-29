@@ -9,7 +9,8 @@ import xiangshan.evu.insns._
 import yunsuan.vector.cvt.{ConvertFormat, ConvertParams, GenericConvert, NativeBF16Convert, SharedFiniteConvert}
 
 class LowPrecisionInstruction(entry: EvuLowPrecision.Entry) extends VectorInstruction {
-  val props = Seq(F6(entry.funct6.U(6.W)), F3(VectorConsts.OPIVV), SEW(2.U), SetsWMask.N) ++
+  val props = Seq(F6(entry.funct6.U(6.W)), F3(VectorConsts.OPIVV), SEW(2.U),
+    if (entry.isConversion) SetsWMask.N else SetsWMask.Y) ++
     entry.subop.map(op => Seq(RS1(op.U(5.W)))).getOrElse(Seq(ReadsVS1.Y))
 }
 

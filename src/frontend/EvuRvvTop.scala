@@ -4,6 +4,7 @@ import chisel3._
 import chisel3.util._
 import freechips.rocketchip.tile.CoreModule
 import org.chipsalliance.cde.config.Parameters
+import xiangshan.evu.VectorExtension
 import xiangshan.evu.adapter.EvuVectorSubsystem
 import xiangshan.evu.common._
 import xiangshan.evu.mem.VectorMemIO
@@ -25,6 +26,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   })
   val front = Module(new RvvFrontend)
   val walk = Module(new RvvMemoryWalk)
+  val scalar = Module(new RvvScalarRead)
   val engine = Module(new EvuVectorSubsystem)
   val initial = WireDefault(0.U.asTypeOf(new RvvState))
   initial.config.vtype.vill := true.B
@@ -42,11 +44,15 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   val full = tail + 1.U === head
   val pcs = Mem(1 << vParams.vatSz, UInt(xLen.W))
   val local = RegInit(false.B)
-  val extracting = RegInit(false.B)
-  val source = Reg(UInt(5.W))
+  scalar.io.start.valid := io.request.fire && front.io.extract
+  scalar.io.start.bits := front.io.issue
   val next = Reg(new RvvState)
   val response = Reg(new RvvResponse)
   val run = front.io.execute
+  when(io.request.fire && run && !front.io.issue.vmu) {
+    assert(VectorExtension.owns(io.request.bits.word) ===
+      (VectorExtension.privateTag(front.io.issue) || front.io.issue.scalarVrfSource))
+  }
   // Do not resample a non-zero vstart or old CSR value on a younger request.
   val allowed = !local && Mux(run, !full && (!pending || !state.start.orR), !pending)
   io.request.ready := allowed && (!run || engine.io.issue.ready)
@@ -67,23 +73,18 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   }
   when(io.request.fire && !run) {
     local := true.B
-    extracting := front.io.extract
-    source := front.io.issue.rs2
     response := front.io.result
     next := front.io.next
   }
   val read = engine.io.retiredRead
-  read.req.valid := (extracting || walk.io.read.req.valid) && !engine.io.busy
-  read.req.bits.eg := Mux(extracting, source << log2Ceil(egsPerVReg), walk.io.read.req.bits.eg)
-  read.req.bits.lastOperand := false.B
-  walk.io.read.req.ready := read.req.ready && !engine.io.busy && !extracting
-  walk.io.read.resp := read.resp
-  when(read.req.fire && extracting) {
-    val width = state.config.vtype.vsew
-    val words = Seq(8,16,32).map(n => Cat(Fill(xLen-n, response.fp || read.resp(n-1)), read.resp(n-1,0)))
-    response.data := VecInit(words)(width(1,0))
-    extracting := false.B
+  assert(!(walk.io.busy && scalar.io.busy))
+  read.req.valid := (scalar.io.read.req.valid || walk.io.read.req.valid) && !engine.io.busy
+  read.req.bits := Mux(scalar.io.busy, scalar.io.read.req.bits, walk.io.read.req.bits)
+  for (port <- Seq(scalar.io.read, walk.io.read)) {
+    port.req.ready := read.req.ready && !engine.io.busy
+    port.resp := read.resp
   }
+  when(scalar.io.result.valid) { response.data := scalar.io.result.bits }
   // Capture both release channels, including simultaneous writeback + store
   // ack. Flag events retire into the per-VAT sticky bits one cycle later.
   val width = 1 << vParams.vatSz
@@ -101,7 +102,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   done := (done | RegNext(releases, 0.U(width.W))) & ~Mux(retire, UIntToOH(head, width), 0.U)
   engine.io.completionVat.valid := ready
   engine.io.completionVat.bits := head
-  io.response.valid := !walk.io.busy && Mux(local, !extracting, ready)
+  io.response.valid := !walk.io.busy && Mux(local, !scalar.io.busy, ready)
   io.response.bits := response
   when(!local) {
     io.response.bits := 0.U.asTypeOf(new RvvResponse)

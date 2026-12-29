@@ -157,9 +157,17 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   val extOK = VectorExtension.decode(u, ext) && r.extension && r.fs && (u.sew =/= 1.U || r.half)
   val opOK = RvvDecode(u, r.half, r.frm) && (!u.isOpf || r.fs)
   io.issue := Mux(custom, ext, u)
+  // vfcvt.rtz.x.f.v uses the same signed word converter, with a local
+  // rounding override. Preserve the original word for illegal instruction tval.
+  when(u.opcode === opcVector && f3 === OPFVV && u.funct6 === 18.U && a === 7.U) {
+    io.issue.bits := Cat(w(31,20), 1.U(5.W), w(14,0))
+    io.issue.rm := 1.U
+  }
   val single = u.opcode === opcVector && u.funct6 === 16.U && u.vm && !state.start.orR &&
     (!u.isOpf || (r.fs && r.frm <= 4.U && (u.sew === 2.U || (u.sew === 1.U && r.half))))
-  val extract = single && f3.isOneOf(OPMVV, OPFVV) && a === 0.U
+  val scan = u.opcode === opcVector && f3 === OPMVV && u.funct6 === 16.U &&
+    a.isOneOf(16.U, 17.U) && !state.start.orR
+  val extract = (single && f3.isOneOf(OPMVV, OPFVV) && a === 0.U) || scan
   val insert = single && f3.isOneOf(OPMVX, OPFVF) && u.rs2 === 0.U
   when(insert) {
     // A one-element unmasked merge writes the low element, even for LMUL>1.

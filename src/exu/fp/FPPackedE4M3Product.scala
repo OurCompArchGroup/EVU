@@ -23,7 +23,7 @@ class FPPackedE4M3Product(implicit p: Parameters) extends PipelinedFunctionalUni
   product.io.in.valid := io.iss.valid
   product.io.in.bits.a := group(op.rvs2_data)
   product.io.in.bits.b := group(op.rvs1_data)
-  product.io.in.bits.active := VecInit((0 until 16).map(i => op.eidx +& i.U < op.vl)).asUInt
+  product.io.in.bits.active := VecInit.tabulate(16)(i => op.wmask(4 * i)).asUInt
   product.io.in.bits.tag := op.wvd_eg
   product.io.out.ready := true.B
   private val reserved = io.pipe(depth - 1)
