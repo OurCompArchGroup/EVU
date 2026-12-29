@@ -38,7 +38,8 @@ private[frontend] object RvvDecode {
     val gather = (vv || vi || vx) && f === 12.U
     val widen = ((mv || mx) && ops(48, 49, 50, 51, 59) ||
       fv && f === 18.U && a.isOneOf(12.U,13.U)) && sew < 2.U
-    val narrow = (vi && ops(44, 47) || fv && f === 18.U && a.isOneOf(20.U,21.U,29.U)) && sew < 2.U
+    val narrow = ((vv || vx || vi) && f(5,2) === 11.U ||
+      fv && f === 18.U && a.isOneOf(20.U,21.U,29.U)) && sew < 2.U
     val extend = mv && f === 18.U && a.isOneOf(6.U, 7.U) && sew =/= 0.U
     val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
       f === 18.U && sew === 2.U && a.isOneOf(0.U, 1.U, 2.U, 3.U, 6.U, 7.U))
@@ -67,7 +68,9 @@ private[frontend] object RvvDecode {
     val legalGroups = (!(widen || narrow) || mag =/= 3.U) &&
       (!compare || (lowDest(b, mask) && (!usesA || lowDest(a, mask)))) &&
       (!widen || (highSource(b, wide, !t.vlmul_sign) && (!usesA || highSource(a, wide, !t.vlmul_sign)))) &&
-      (!narrow || lowDest(b, wide)) && (!extend || highSource(b, mask, mag.orR)) &&
+      // A .wv shift cannot read any register as both SEW and 2*SEW.
+      (!narrow || (lowDest(b, wide) && (!vv || ((a ^ b) & ~wide).orR))) &&
+      (!extend || highSource(b, mask, mag.orR)) &&
       (!gather || (!overlap(b, mask) && !(vv && overlap(a, mask)))) &&
       (!(slide && !f(0)) || !overlap(b, mask)) && (u.vm || d =/= 0.U || reduce || compare)
     val restartable = logic || arithmetic || shift || product || fp && !ops(32, 33) || move
