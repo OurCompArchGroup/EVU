@@ -44,7 +44,9 @@ private[frontend] object RvvDecode {
     val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
       f === 18.U && sew === 2.U && a.isOneOf(0.U, 1.U, 2.U, 3.U, 6.U, 7.U))
     val fp = (fv || vf) && (ops(0, 2, 4, 6, 8, 9, 10, 32, 36) || f(5,3) === 5.U) || vf && ops(33, 39)
-    val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && half)))
+    // BF16 to/from FP32 uses its own converter. Neither direction reads FP16.
+    val bf16Convert = fv && f === 18.U && a.isOneOf(13.U, 29.U)
+    val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && (half || bf16Convert))))
     val selected = logic || arithmetic || shift || product || compare || move || reduce || slide || gather ||
       widen || narrow || extend || funary || fp || maskLogic
 
