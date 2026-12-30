@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R9, experimental)
+## Small-core RVV port (R10, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -72,6 +72,20 @@ use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
 | 15 / 16 | MX encode / decode | S1 byte 0 supplies the scale. F3 selects the format. |
 | 17 | Block dot | Read D words 0/1/2 for FP32 seed and two scale bytes. Update only word 0. |
 | 18 / 19 | PACK.line | For i={bit 25,F3}, use source group i%4, S1 word i and destination slot i%8. |
+
+MXINT4 **q/4** (`15/1`, `16/1`) accepts up to 32 elements sharing one
+UE8M0 scale in S1 byte 0. Use disjoint D and sources. Encoding puts the
+even element in the low nibble and preserves the last high nibble at odd VL.
+Clear D first if a consumer requires zero padding. Decoding ignores that
+padding. Only active elements affect flags. The 16 lanes take two issues
+for VL 17–32. Signed q (`F3=4`) and the FP6 conversions still stop at 16.
+
+```asm
+li t0, 32
+vsetvli zero, t0, e32, m1, tu, mu
+evu.mx EVU_MXINT4_QDIV4, 3, 1, 2     # 32 FP32 in v1 -> 16 bytes in v3
+evu.mx EVU_MXINT4_QDIV4, 5, 3, 2, 1  # same scale -> 32 FP32 in v5
+```
 
 Block dot computes one result in the VRF. Its FP32 rounding boundaries are
 the group sum, each scale multiplication and the final seed addition. A
@@ -147,7 +161,7 @@ data. Keep one scale byte per row and K group in a separate plane.
 | MXFP4 (E2M1), MXINT4 (signed q/4) | UE8M0 | 33, 34 / 1–32 |
 | MXFP8 (E5M2, E4M3FN) | UE8M0 | 35, 36 / 1–32 |
 
-Modes 29/30 convert MXINT4 q/4 (VL 1–16); 27/28 retain signed q.
+ABI 2 modes 29/30 convert MXINT4 q/4 (VL 1–16); 27/28 retain signed q.
 [MatrixBlockDot](src/exu/fp/FPMatrixBlockDot.scala) updates **one FP32 output**
 per instruction (e32/m1, starts at element 0, VL=valid K). Software supplies A and B
 in `vs2` and `descriptor[4:0]`. A distinct destination holds the FP32 seed in
@@ -188,6 +202,12 @@ choosing an engine.
 **Update this section in every PR.** Record the measured revision, configuration,
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
+
+R10 H (`3e26644`, 2026-12-30): local DC, H300 ULVT TT 0.85 V / 85 °C,
+zero wire load, 400 ps, 100 ps setup uncertainty, 50 ps I/O. Packed conversion
+EXU 12,451 → 10,426 µm², +0.020 ps worst setup slack after replacing per-lane
+shifts with aligned slice selection. Its sequencer: +0.012 ps. Combinational
+RVV decode only: +0.034 ps. No whole H result or routed timing yet.
 
 R9 E (`ecb0806`, 2026-12-30): local DC with the same 400 ps constraints.
 The BF16 widening accumulator shares the FP32 FMA EXU (28,380 µm²,
