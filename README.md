@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R6, experimental)
+## Small-core RVV port (R7, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -26,6 +26,16 @@ segment transfers or direct CUTE TR/ACC access are provided by this port.
 [Standard FP conversions](src/exu/fp/FPConv.scala) share one I32/U32 ↔ FP32
 datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
 override rounding on that operation only. The core supplies a legal `frm`.
+BF16 widening and narrowing work independently of `half`. To compute BF16
+EXP2 at RNE, widen to FP32, run `evu.exp2`, then narrow. Double LMUL for
+the middle step and preserve VL. The intermediate and its flags are visible.
+
+Equal-width FP16/FP32 supports all eight fused multiply-add variants in VV
+and VF form, plus reverse scalar subtract. Narrowing shifts and clips accept
+vector, scalar or immediate counts at SEW 8 and 16, with `vstart=0`. `vnclip[u]`
+uses `vxrm` and sticks `vxsat` only for active elements. Do not read a register
+at two different element widths in one instruction, including masked data
+reads of v0. This restriction also applies at VL=0.
 
 [CUSTOM-0](src/insns/VectorExtension.scala) uses vector operands D, S2 and S1.
 F7 is hexadecimal. Rounding is fixed RNE where applicable. Unless listed below,
@@ -151,11 +161,14 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-R6 Q (`EvuRvvTop`, RTL `c6d2262`, 2026-12-29): local DC setup at 400 ps,
-100 ps uncertainty and 50 ps I/O: frontend +0.031 ps, memory walk +0.064 ps,
-one 64-bit FP conversion block +0.028 ps. The previous R5 FMA segment measured
-−12.909 ps. Whole-unit Q result pending. These cuts do not measure cross-module
-timing or physical closure.
+R6 Q (`EvuRvvTop`, RTL `c6d2262`, 2026-12-30): DC H300 ULVT, TT 0.85 V /
+85 °C, zero wire load, 32 CM2 banks, 100 ps setup uncertainty, 50 ps I/O.
+Area 318,340 µm². At 400 ps: WNS −88.875 ps, TNS −7,473.36 ns, 129,022
+violating endpoints (43,522 below −70 ps). Rechecking the same netlist at
+500 ps gives +11.125 ps setup; 3,384 hold violations remain in the VRF.
+R7 V (`d8d32c2`) has only local 400 ps results: frontend +0.110 ps,
+shift pipe +0.070 ps, two execute sequencers +0.026 / +0.055 ps. These
+cuts do not measure cross-module timing or physical closure.
 
 Historical ABI 2 C17 experiment (packed `EvuTop`,
 32 CM2 VRF banks), DC H300 ULVT at TT
