@@ -555,10 +555,15 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
     getEgId(inst.rs1, next_eidx, vs1_eew, inst.reads_vs1_mask),
     getEgId(read2, nextSourceIndex, vs2_eew, inst.reads_vs2_mask),
     getEgId(read3, next_eidx, vs3_eew, false.B))
-  val enabledReads = Seq(renv1 && !inst.scalarVrfSource, renv2, renvd)
+  // A widening accumulator streams a fresh FP32 addend on every issue.
+  // Its two narrow sources need a hint only when the next issue changes
+  // rows. The separate contiguous check still gates a second lookahead.
+  val nextSourceRow = if (supportsWideAcc) !keepHalfRow else true.B
+  val enabledReads = Seq(renv1 && !inst.scalarVrfSource && nextSourceRow, renv2 && nextSourceRow, renvd)
+  val streamLayout = if (supportsWideAcc) true.B else
+    vs1_eew === vd_eew && vs2_eew === vd_eew && vs3_eew === vd_eew
   val prefetchAllowed = valid && !tail && !inst.reduction && !uses_perm && !elementwise &&
-    vs1_eew === vd_eew && vs2_eew === vd_eew && vs3_eew === vd_eew &&
-    !inst.reads_vs1_mask && !inst.reads_vs2_mask && !inst.writes_mask
+    streamLayout && !inst.reads_vs1_mask && !inst.reads_vs2_mask && !inst.writes_mask
   val reductionStream = valid && inst.isOpf && renacc && parallel_acc &&
     !acc_fold && !acc_merge && !eidx_tail && next_eidx < eff_vl && !renvm &&
     !uses_perm && !elementwise && vs2_eew === vd_eew && !inst.reads_vs2_mask && !inst.writes_mask
