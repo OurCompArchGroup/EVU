@@ -231,15 +231,14 @@ The four-entry configuration queue and frontend cut has +0.036 ps setup.
 FP conversion: +0.002 ps. DIV/SQRT including the write grant: +0.000 ps
 (rounded); the path through the grant now has +34.611 ps. Each RVV load
 and store issue queue shrank from eight to four entries, 813 → 424 µm²,
-+74.304 ps setup in isolation. The 32-CM2 whole run is queued after R11 C.
++74.304 ps setup in isolation. The 32-CM2 whole run is queued after R8 Y.
 
 R11 C (`2dc0e55`, 2026-12-30): small-core port without block dot. Local DC,
 H300 ULVT TT 0.85 V / 85 °C, zero wire load, 400 ps, 100 ps setup uncertainty,
 50 ps I/O. BF16 conversion sequencer 1,867 → 1,870 µm² (+0.021 ps setup).
 DIV/SQRT EXU 11,052 µm² (+0.008 ps); adding the VRF grant logic to the cut
 leaves less than 0.001 ps slack. These cuts exclude SRAM and physical wiring.
-The unchanged FMA EXU still has −29.146 ps. Whole C with 32 CM2 banks is
-queued after R9 E.
+The unchanged FMA EXU still has −29.146 ps. Whole C was deferred before DC.
 
 R10 H (`3e26644`, 2026-12-30): local DC, H300 ULVT TT 0.85 V / 85 °C,
 zero wire load, 400 ps, 100 ps setup uncertainty, 50 ps I/O. Packed conversion
@@ -252,7 +251,7 @@ The BF16 widening accumulator shares the FP32 FMA EXU (28,380 µm²,
 −29.146 ps setup, 3,845 violations, versus −25.039 ps before). The DIV EXU
 with row estimates is 11,038 µm² (+2,872), +0.003 ps. The frontend with
 retirement and the engine boundary exposed has +0.009 ps. E retains block
-dot. The 32-CM2 whole run for E is queued behind Y; see Q for older data.
+dot. Whole E was deferred before DC; see Q for older data.
 
 R8 Z (`aef2830`, 2026-12-30): local DC at the same 400 ps constraints as Q
 below. Frontend +0.008 ps, memory walk +0.017 ps, EXP2 sequencer +0.125 ps.
