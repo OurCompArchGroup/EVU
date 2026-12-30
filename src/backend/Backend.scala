@@ -54,8 +54,11 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   val all_supported_insns = xissParams.flatMap(_.insns)
   val contextLayouts = xissParams.map(path => ExecuteContextLayout.forPath(path.name))
 
-  val vlissq = Module(new IssueQueue(vParams.evu.issueDepth, 1, IssueKind.Load))
-  val vsissq = Module(new IssueQueue(vParams.evu.issueDepth, 1, IssueKind.Store))
+  // Memory requests also occupy VMU slots. Limit the window scanned by
+  // every younger sequencer, keeping the full depth for compute bursts.
+  private val memoryIssueDepth = if (vParams.rvvPort) 4 else vParams.evu.issueDepth
+  val vlissq = Module(new IssueQueue(memoryIssueDepth, 1, IssueKind.Load))
+  val vsissq = Module(new IssueQueue(memoryIssueDepth, 1, IssueKind.Store))
   val vpissq = Module(new IssueQueue(vParams.evu.issueDepth, ExecuteContextLayout.reductionContexts, IssueKind.Permute))
   val vxissqs = xissParams.zip(contextLayouts).map { case (path, layout) =>
     Module(new IssueQueue(vParams.evu.issueDepth, layout.size, IssueKind.Execute)).suggestName(s"vxissq_${path.name}")
