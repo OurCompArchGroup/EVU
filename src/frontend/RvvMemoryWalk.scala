@@ -29,7 +29,7 @@ class RvvMemoryWalk(implicit p: Parameters) extends CoreModule with HasVectorPar
       val index = UInt(log2Ceil(maxVLMax).W)
     })
   })
-  val idle :: mask :: select :: offset :: check :: slice :: trim :: send :: waitForAck :: Nil = Enum(9)
+  val idle :: mask :: select :: addOffset :: check :: slice :: trim :: send :: waitForAck :: Nil = Enum(9)
   val phase = RegInit(idle)
   val op = RegEnable(io.start.bits, io.start.valid)
   val lo = RegEnable(io.lo, io.start.valid)
@@ -44,8 +44,14 @@ class RvvMemoryWalk(implicit p: Parameters) extends CoreModule with HasVectorPar
   val step = Mux(op.orig_mop === mopStrided, op.rs2_data, bytes)
   val bit = index(log2Ceil(dLen)-1,0)
   val fetchMask = phase === mask
+  val skip = index < op.vstart || (!op.vm && !pred(bit))
+  // Use the selection cycle for the index read. A stalled reader keeps the
+  // same index and predicate. Only a returned, active offset reaches the adder.
+  val fetchIndex = phase === select && indexed && !skip
+  val offsetBytes = RegEnable(extractElem(io.read.resp, op.mem_idx_size, index),
+    fetchIndex && io.read.req.ready)
   io.busy := phase =/= idle
-  io.read.req.valid := fetchMask || phase === offset
+  io.read.req.valid := fetchMask || fetchIndex
   io.read.req.bits.lastOperand := false.B
   io.read.req.bits.eg := Mux(fetchMask, index >> log2Ceil(dLen),
     getEgId(op.rs2, index, op.mem_idx_size, false.B))
@@ -58,11 +64,11 @@ class RvvMemoryWalk(implicit p: Parameters) extends CoreModule with HasVectorPar
   }
   when(io.read.req.fire) {
     when(fetchMask) { pred := io.read.resp; phase := Mux(bulk, slice, select) }
-    .otherwise {
-      val offsetBytes = extractElem(io.read.resp, op.mem_idx_size, index)
-      address := op.rs1_data + offsetBytes
-      phase := check
-    }
+    .otherwise { phase := addOffset }
+  }
+  when(phase === addOffset) {
+    address := op.rs1_data + offsetBytes
+    phase := check
   }
   // The physical line boundary repeats at the same position in every
   // register row. A line-aligned base has split=0, hence just one slice.
@@ -84,15 +90,14 @@ class RvvMemoryWalk(implicit p: Parameters) extends CoreModule with HasVectorPar
     byteEnable := enabled
     phase := send
   }
-  val skip = index < op.vstart || (!op.vm && !pred(bit))
   val empty = bulk && !byteEnable.orR
   val next = Mux(bulk, limit, index +& 1.U)
-  when(phase === select && !skip) { phase := Mux(indexed, offset, check) }
+  when(phase === select && !skip && !indexed) { phase := check }
   when((phase === select && skip) || (phase === send && empty) || io.completed) {
     assert(!io.completed || phase === waitForAck)
     byteEnable := all
     index := next
-    address := address + step
+    when(!indexed && !bulk) { address := address + step }
     val newPredicate = !op.vm && !next(log2Ceil(dLen)-1,0).orR
     phase := Mux(next === op.vconfig.vl, idle, Mux(newPredicate, mask, Mux(bulk, slice, select)))
   }

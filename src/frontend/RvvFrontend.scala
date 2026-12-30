@@ -244,9 +244,13 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   // legality result through two variable shifts before the range adder.
   val span = Mux(u.umop === lumopWhole, (vLen/8).U << OHToUInt(u.nf +& 1.U),
     Mux(u.umop === 11.U, (vl +& 7.U) >> 3, vl << eew))
-  val end = x1 +& span
+  // Check the grant budget in parallel with the transfer length. Clamp an
+  // oversized grant to the physical limit; retain the borrow for base > hi.
+  val physicalLimit = (BigInt(1) << paddrBits).U
+  val limit = Mux(r.hi(paddrBits), physicalLimit, r.hi)
+  val available = limit -& x1(paddrBits,0)
   val misaligned = (x1 & VecInit(0.U,1.U,3.U,7.U)(eew)).orR
-  val outside = x1 < r.lo || end > r.hi || end > (BigInt(1) << paddrBits).U
+  val outside = x1 < r.lo || (x1 >> (paddrBits+1)).orR || available(paddrBits+1) || available < span
   // Ambiguous bounds fall back to element checks. Inactive lanes never
   // fault, and a valid prefix may commit before a fault on the next page.
   io.walk := legal && u.vmu && active && (!u.vm || u.orig_mop =/= mopUnit || misaligned || outside)

@@ -563,10 +563,12 @@ class VectorBackend(implicit p: Parameters) extends CoreModule()(p) with HasVect
   // SRAM read port, including the normal VRF reset interlock.
   io.retiredRead.req.ready := vrf.io.vss.rvd.req.ready
   io.retiredRead.resp := vrf.io.vss.rvd.resp
+  // The resident store owns its address even while blocked. The global
+  // drain check gates valid, not the collector's address and data muxes.
+  when(!vss.io.busy) { vrf.io.vss.rvd.req.bits := io.retiredRead.req.bits }
   when(io.retiredRead.req.valid) {
-    assert(!io.busy && !vss.io.rvd.valid)
+    assert(!io.busy && !vss.io.busy)
     vrf.io.vss.rvd.req.valid := true.B
-    vrf.io.vss.rvd.req.bits := io.retiredRead.req.bits
     vss.io.rvd.ready := false.B
   }
   // A forwarding hit forces ready; do not feed collector ready back into its invalidation.
