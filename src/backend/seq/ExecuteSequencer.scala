@@ -135,6 +135,8 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   private val hasOperandCvt = EvuNative.supportsConversion(supported_insns)
   private val operandCvt = hasOperandCvt.B && EvuNative.isConvertOp(inst.funct3, inst.funct6)
   val lowPrecision = lowpMatch(inst, _ => true) || operandCvt
+  private val hasBf16Cvt = lowpEntries.exists(_.isBf16Conversion)
+  private val packedBf16Cvt = lowpMatch(inst, _.isBf16Conversion)
   private val packedSource = lowpMatch(inst, _.sourceBits == 4)
   private val packedDestination = lowpMatch(inst, _.destinationBits == 4)
   private val amaxCapable = !reductionOnly && dLen == 512 && supported_insns.exists(i =>
@@ -258,9 +260,9 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   // in the existing capture registers until the next issue changes source EG.
   private val keepPackedSources = packedProduct && !tail && !io.dis.fire &&
     (eidx >> dLenOffBits) === (next_eidx >> dLenOffBits)
-  // FP32 lanes consume a packed BF16 row in two issues. EXP2 needs only
-  // vs2, VF broadcasts its scalar, VV holds both sources. Never hold old vd.
-  private val keepHalfRow = if (supportsExp2 || supportsWideAcc) {
+  // FP32 lanes consume a packed BF16 row in two issues. EXP2 and CVT need
+  // only VS2; widening VV FMA holds both narrow inputs, never old VD.
+  private val keepHalfRow = if (supportsExp2 || supportsWideAcc || hasBf16Cvt) {
     !tail && !io.dis.fire && vs2_eew === 1.U && incr_eew === 2.U &&
       (eidx >> (dLenOffBits - 1)) === (next_eidx >> (dLenOffBits - 1))
   } else false.B
@@ -573,10 +575,11 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   // A widening accumulator streams a fresh FP32 addend on every issue.
   // Its two narrow sources need a hint only when the next issue changes
   // rows. The separate contiguous check still gates a second lookahead.
-  val nextSourceRow = if (supportsWideAcc) !keepHalfRow else true.B
+  val nextSourceRow = if (supportsWideAcc || hasBf16Cvt) !keepHalfRow else true.B
   val enabledReads = Seq(renv1 && !inst.scalarVrfSource && nextSourceRow, renv2 && nextSourceRow, renvd)
   val streamLayout = if (supportsWideAcc) true.B else
-    vs1_eew === vd_eew && vs2_eew === vd_eew && vs3_eew === vd_eew
+    (vs1_eew === vd_eew && vs2_eew === vd_eew && vs3_eew === vd_eew) ||
+      packedBf16Cvt || (hasBf16Cvt.B && inst.funct3 === OPFVV)
   val prefetchAllowed = valid && !tail && !inst.reduction && !uses_perm && !elementwise &&
     streamLayout && !inst.reads_vs1_mask && !inst.reads_vs2_mask && !inst.writes_mask
   val reductionStream = valid && inst.isOpf && renacc && parallel_acc &&
@@ -824,8 +827,11 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
 
   // Form the next intents independently of arbitration. Only the common
   // advance enable depends on the grant; merge and fold retain all intents.
+  // RAW BF16 uses true byte EEWs. Release a destination only after the last
+  // slice of its row issues; the EXU still owns the pending write.
   val nextWrite = retireEg(wvd_mask, inst.rd, wvd_eg,
-    next_is_new_eg(eidx, next_eidx, vd_eew, inst.writes_mask) && !inst.reduction && !lowPrecision && !blockMax)
+    next_is_new_eg(eidx, next_eidx, vd_eew, inst.writes_mask) && !inst.reduction &&
+      (!lowPrecision || packedBf16Cvt) && !blockMax)
   val nextRead2 = retireEg(rvs2_mask, read2, io.rvs2.req.bits.eg,
     next_is_new_eg(sourceIndex, nextSourceIndex, vs2_eew, inst.reads_vs2_mask) &&
       !(inst.reduction && head) && !rgather_v && !aligned_slide)
