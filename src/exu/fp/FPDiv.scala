@@ -354,13 +354,14 @@ class FPDivSqrt(implicit p: Parameters)
     val results = Reg(Vec(laneCount, UInt(32.W)))
     val exceptions = Reg(Vec(laneCount, UInt(5.W)))
     val prepared = valid && wideOperation && !iss_fire_pipe
-    launch := prepared && op.wmask.orR && !running
+    // A waiting row has its own recoded operands. Transfer ownership on
+    // the old row's write handshake; backpressure keeps the old row intact.
+    launch := prepared && op.wmask.orR && (!running || io.write.fire)
     val owner = RegEnable(op.vat, launch)
     val destination = RegEnable(op.wvd_eg, launch)
     val mask = RegEnable(op.wmask, launch)
     val tail = RegEnable(op.tail, launch)
-    when(launch) { running := true.B }
-    when(running && io.write.fire) { running := false.B }
+    when(launch || io.write.fire) { running := launch }
     when(running) {
       io.hazard.bits.vat := owner
       io.hazard.bits.eg := destination

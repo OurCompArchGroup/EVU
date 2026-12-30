@@ -22,6 +22,13 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
     val mask = Input(UInt(64.W))
     val numerator = Input(UInt(512.W))
     val denominator = Input(UInt(512.W))
+    val tag = Input(UInt(5.W))
+    val destination = Input(UInt(8.W))
+    val more = Input(Bool())
+    val owner = Output(UInt(5.W))
+    val writeEg = Output(UInt(8.W))
+    val tail = Output(Bool())
+    val waiting = Output(Bool())
     val result = Output(UInt(512.W))
     val resultMask = Output(UInt(512.W))
     val resultValid = Output(Bool())
@@ -43,8 +50,14 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
   divider.io.iss.op.rvs1_data := io.denominator
   divider.io.iss.op.rvs2_data := io.numerator
   divider.io.iss.op.wmask := io.mask
-  divider.io.iss.op.tail := true.B
+  divider.io.iss.op.vat := io.tag
+  divider.io.iss.op.wvd_eg := io.destination
+  divider.io.iss.op.tail := !io.more
   divider.io.write.ready := io.ready
+  io.owner := divider.io.hazard.bits.vat
+  io.writeEg := divider.io.write.bits.eg
+  io.tail := divider.io.tail
+  io.waiting := divider.waitingHazard.valid
   io.result := divider.io.write.bits.data
   io.resultMask := divider.io.write.bits.mask
   io.resultValid := divider.io.write.valid
@@ -66,6 +79,58 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
   }
 
   behavior of "Parallel FP32 division and square root"
+
+  it should "hand off a prepared row only when the previous write is accepted" in {
+    test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.ready.poke(false.B)
+      dut.io.unary.poke(false.B)
+      dut.io.selector.poke(0.U)
+      dut.io.rounding.poke(0.U)
+      def row(tag: Int, lane: Int, denominator: Int, last: Boolean): Unit = {
+        dut.io.tag.poke(tag.U)
+        dut.io.destination.poke((64 + lane).U)
+        dut.io.more.poke((!last).B)
+        dut.io.mask.poke((BigInt(15) << (4*lane)).U)
+        dut.io.numerator.poke((word(1) << (32*lane)).U)
+        dut.io.denominator.poke((word(denominator.toFloat) << (32*lane)).U)
+        dut.io.valid.poke(true.B)
+        dut.clock.step()
+        dut.io.valid.poke(false.B)
+      }
+      row(1, 0, 0, last = false)
+      dut.clock.step(2)
+      row(17, 15, 3, last = true)
+      dut.clock.step(20)
+      for (ready <- Seq(false, false, true)) {
+        dut.io.ready.poke(ready.B)
+        dut.io.waiting.expect(true.B)
+        dut.io.owner.expect(1.U)
+        dut.io.writeEg.expect(64.U)
+        dut.io.tail.expect(false.B)
+        dut.io.resultValid.expect(true.B)
+        dut.io.result.expect(word(Float.PositiveInfinity).U)
+        dut.io.resultMask.expect("hffffffff".U)
+        dut.io.flags.expect(8.U)
+        dut.io.flagsValid.expect(ready.B)
+        dut.clock.step()
+      }
+      dut.io.waiting.expect(false.B)
+      dut.io.resultValid.expect(false.B)
+      dut.io.ready.poke(false.B)
+      dut.clock.step(20)
+      dut.io.ready.poke(true.B)
+      dut.io.owner.expect(17.U)
+      dut.io.writeEg.expect(79.U)
+      dut.io.tail.expect(true.B)
+      dut.io.resultValid.expect(true.B)
+      dut.io.result.expect((BigInt("3eaaaaab",16) << 480).U)
+      dut.io.resultMask.expect((BigInt("ffffffff",16) << 480).U)
+      dut.io.flags.expect(1.U)
+      dut.io.flagsValid.expect(true.B)
+      dut.clock.step()
+      dut.io.busy.expect(false.B)
+    }
+  }
 
   it should "issue every FP32 operation by row and FP16 by element" in {
     for (op <- FPDivSqrtFactory.insns) {
