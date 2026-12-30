@@ -1,6 +1,6 @@
 # EVU
 
-EVU is the external vector unit in XSAI. Start at [EvuTop](src/EvuTop.scala)
+This is the ABI 2 external vector unit in XSAI. Start at [EvuTop](src/EvuTop.scala)
 for command admission, memory requests and completion. Follow a command through
 [EvuVectorBackend](src/backend/EvuVectorBackend.scala) into the vector pipeline.
 
@@ -61,7 +61,8 @@ by handshake: ordinary MX scales and a zero seed can shorten the operation.
 
 `EVCAP[40]` adds MX scale generation after an FP32 absolute maximum. Modes
 40–43 (MXFP4, MXINT4 q/4, E5M2, E4M3FN) encode one magnitude into one UE8M0
-byte at VL=1. They leave the rest of the destination and flags intact. The
+byte at e32/m1, VL=1. Set the descriptor's B field to zero and choose a
+nonzero destination distinct from A. The other bytes and flags are unchanged. The
 existing AMAX instruction computes four G16 maxima; PACK consumes a supplied
 multiplier and keep mask. Neither produces a G32 scale. NVFP4 keeps its
 separate E4M3 scale and FP32 reciprocal rounding.
@@ -91,22 +92,28 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-Whole-unit baseline: `edbd514` with YunSuan `43865c4` (packed `EvuTop`,
-32 CM2 VRF banks), DC H300 ULVT at TT
-0.85 V / 85 °C, ideal clocks, zero wire load. Compiled at 400 ps with 100 ps
-setup uncertainty. Track **400 ps setup WNS** against −70 ps first, then −50 ps.
-Both are interim targets. Negative slack is still a violation. The 500 ps row
-is a reference on the same netlist with the same uncertainty.
+**ABI 2 T (`63afa41`, YunSuan `3d82fba`): whole-unit DC pending.** The
+production RTL differs from C17 in `EvuDispatchAdapter` and `EvuVectorBackend`.
+The dispatch adapter alone measured +38.542 ps setup slack and 454.138 µm²
+at 400 ps. Packed XSAI passed 96 guest images against project NEMU `543b5a77`;
+60 timed workloads and 28 general timing points matched C17.
+
+**Last whole-unit measurement: C17** (EVU tree `dff6fb2`, XSTop archive
+SHA-256 prefix `076f9b1ab58a64c0`). Packed `EvuTop`, 32 CM2 VRF banks,
+DC H300 ULVT at TT 0.85 V / 85 °C, ideal clock, zero wire load. Compiled at
+400 ps with 100 ps setup uncertainty and 50 ps I/O delays. The 500 ps row
+uses the same netlist and uncertainty. The interim setup targets at 400 ps
+are −70 ps and then −50 ps. Negative slack is a violation.
 
 | Check | WNS | TNS | Violating endpoints |
 | --- | ---: | ---: | ---: |
-| Setup, 2.5 GHz | −92.904 ps | −7,992.10 ns | 145,282 |
-| Setup, 2 GHz reference | +7.096 ps | 0 ns | 0 |
-| Hold (VRF SRAM D/ADR/WEM) | −35.316 ps | −69.382 ns | 2,239 |
+| Setup, 2.5 GHz | −80.441 ps | −6,477.19 ns | 126,485 |
+| Setup, 2 GHz reference | +19.559 ps | 0 ns | 0 |
+| Hold (VRF SRAM D/ADR/WEM/WE) | −38.882 ps | −78.075 ns | 3,013 |
 
-R2 local DC (50 ps I/O delays) passed setup at 400 ps for the dot, conversion,
-line adapter, tag router and coalescer cuts from XSTop. Whole-unit timing for
-the configuration and queue changes is pending. These are pre-layout estimates.
+C17 total cell area was 315,252.89 µm² including 24,510.73 µm² of SRAM.
+The worst setup path was FP32 FMA rounding to writeback. These estimates
+exclude routing. Hold and timing after placement still need physical review.
 
 ## Build in XSAI
 
