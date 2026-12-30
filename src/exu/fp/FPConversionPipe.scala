@@ -125,9 +125,13 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val format = Mux1H(hits.collect {
     case (hit, e) if !hasOperandCvt || e.format != ConvertFormat.E2M1.id => hit -> e.format.U
   })
-  // Align the layouts in parallel. Only low payload bits depend on decode.
+  // Packed conversion always starts at lane zero of a 16-element group.
+  // Select whole slices instead of shifting 512 bits by a lane offset.
+  // BF16 also serves standard conversions; keep their element addressing.
+  private def groupBase(index: UInt): UInt =
+    if (earlyByteEnable) Cat(index(index.getWidth - 1, 4), 0.U(4.W)) else index
   def aligned(width: Int): UInt = input.rvs2_data >>
-    (input.eidx << log2Ceil(width))(log2Ceil(dLen) - 1, 0)
+    (groupBase(input.eidx) << log2Ceil(width))(log2Ceil(dLen) - 1, 0)
   val words = aligned(32)
   val payloadWidth = if (bf16) 16 else 8
   val payloads = aligned(payloadWidth)
@@ -188,7 +192,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   }
   private val plan = if (earlyByteEnable) io.pipe(depth - 2) else output
   private val plannedActive = VecInit.tabulate(count) { lane =>
-    val inRange = plan.bits.eidx +& lane.U < plan.bits.vl
+    val inRange = groupBase(plan.bits.eidx) +& lane.U < plan.bits.vl
     if (bf16) {
       val op = plan.bits
       // A narrowed group occupies either half of a row. wmask is already
@@ -204,7 +208,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val widths = narrowWidths :+ 32
   val sel = narrow.toSeq :+ !narrow.asUInt.orR
   val data = Mux1H(sel, narrowWidths.map(packedData) :+ results.asUInt)
-  val destOffset = Mux1H(sel, widths.map(w => output.bits.eidx << log2Ceil(w)))
+  val destOffset = Mux1H(sel, widths.map(w => groupBase(output.bits.eidx) << log2Ceil(w)))
   val shift = destOffset(log2Ceil(dLen) - 1, 0)
   io.write.valid := output.valid
   io.write.bits.eg := output.bits.wvd_eg
@@ -247,7 +251,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     val complete = RegEnable(plan.bits.tail || part === 3.U, plan.valid)
     val current = packedData(8)(127, 0)
     val held = Seq.tabulate(3)(q => RegEnable(current, output.valid && bytes && !complete && quarter === q.U))
-    when(output.valid) { assert(output.bits.eidx(3, 0) === 0.U) }
+    when(ordinary.valid) { assert(input.eidx === groupBase(input.eidx)) }
     when(output.valid && bytes) {
       io.write.valid := complete
       io.write.bits.data := VecInit(held.zipWithIndex.map { case (saved, q) =>
