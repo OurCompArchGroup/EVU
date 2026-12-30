@@ -20,19 +20,22 @@ class VFExp2FU(implicit p: Parameters) extends PipelinedFunctionalUnit(VFExp2Fac
   require(dLen % 64 == 0)
   private val lanes = dLen / 32
 
-  // Start range reduction after the EXU operand register, off the VRF mux.
-  val input = io.pipe(0)
-  val bf16 = input.bits.rs1 === FEXP2_V.bf16Selector.U
-  val source = input.bits.rvs2_data
-  val halfRow = source.asTypeOf(Vec(2, UInt((dLen / 2).W)))(input.bits.eidx(log2Ceil(lanes)))
+  // Sample the formatted operand at the EXU input edge. The common pipe
+  // still supplies valid and metadata; no unformatted row is needed here.
+  val issue = io.iss.op
+  val bf16 = issue.rs1 === FEXP2_V.bf16Selector.U
+  val source = issue.rvs2_data
+  val halfRow = source.asTypeOf(Vec(2, UInt((dLen / 2).W)))(issue.eidx(log2Ceil(lanes)))
   val expanded = VecInit(halfRow.asTypeOf(Vec(lanes, UInt(16.W))).map(x => Cat(x, 0.U(16.W))))
-  val operand = Mux(bf16, expanded.asUInt, source)
+  val operand = RegNext(Mux(bf16, expanded.asUInt, source))
+  val format = RegNext(Mux(bf16, 2.U, issue.rvs2_eew))
+  val input = io.pipe(0)
   val units = Seq.fill(dLen / 64)(Module(new VfExp2_EVU(64)))
   for ((unit, i) <- units.zipWithIndex) {
     unit.io.fire := input.valid
     unit.io.src := operand(64 * (i + 1) - 1, 64 * i)
     unit.io.opType := VfexpType.vfexp2
-    unit.io.sew := Mux(bf16, 2.U, input.bits.rvs2_eew)
+    unit.io.sew := format
     unit.io.rm := input.bits.frm
   }
 
