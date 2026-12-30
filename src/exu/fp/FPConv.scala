@@ -13,6 +13,7 @@ import hardfloat._
 case object FPConvFactory extends FunctionalUnitFactory {
   def insns = Seq(
     FloatConvert(0, 2), FloatConvert(1, 2), FloatConvert(2, 2), FloatConvert(3, 2),
+    FloatConvert(10, 1, widen = true), FloatConvert(11, 1, widen = true),
     FloatConvert(20, 1, narrow = true), FloatConvert(12, 1, widen = true)
   ).map(_.pipelined(3))
   def generate(implicit p: Parameters) = new FPConvPipe()(p)
@@ -59,7 +60,7 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val io = IO(new Bundle {
     val valid = Input(Bool())
     val in = Input(UInt(64.W))
-    // EVU widens only FP16. Keep selection of the row half off the I32 normalizer.
+    // Two narrow elements from the selected half of the source row.
     val halfPair = Input(UInt(32.W))
     val signed = Input(Bool())
     val widen = Input(Bool())
@@ -92,7 +93,9 @@ class FPConvBlock(implicit p: Parameters) extends CoreModule()(p) with HasFPUPar
   val i2s = Seq.tabulate(2) { i =>
     // Use INToRecFN's raw/round boundary as the existing s0 register.
     // Every nonzero 32-bit integer rounds to a normal, finite FP32 value.
-    val raw = RegEnable(rawFloatFromIN(io.signed, in32(i)), io.valid)
+    val elem = io.halfPair(16*i+15, 16*i)
+    val word = Mux(io.widen, Cat(Fill(16, io.signed && elem(15)), elem), in32(i))
+    val raw = RegEnable(rawFloatFromIN(io.signed, word), io.valid)
     val round = Module(new RoundAnyRawFNToRecFN(raw.expWidth, 32, FType.S.exp, FType.S.sig,
       consts.flRoundOpt_sigMSBitAlwaysZero | consts.flRoundOpt_neverUnderflows | consts.flRoundOpt_neverOverflows))
     round.io.in := raw
@@ -165,7 +168,7 @@ class FPConvPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) w
   when(io.pipe(0).valid) {
     val op = io.pipe(0).bits
     assert((rs1 <= 3.U && op.rvs2_eew === 2.U && op.vd_eew === 2.U) ||
-      (rs1 === 12.U && op.rvs2_eew === 1.U && op.vd_eew === 2.U) ||
+      (rs1.isOneOf(10.U, 11.U, 12.U) && op.rvs2_eew === 1.U && op.vd_eew === 2.U) ||
       (rs1 === 20.U && op.rvs2_eew === 2.U && op.vd_eew === 1.U), "unsupported EVU FP conversion")
   }
 

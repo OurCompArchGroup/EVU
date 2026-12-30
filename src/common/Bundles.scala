@@ -100,14 +100,17 @@ class BackendIssueInst(implicit p: Parameters) extends VectorIssueInst()(p) {
       vconfig.vl <= (dLen / 32).U && (linear || xiangshan.evu.EvuNative.usesDescriptor(funct3))
     Mux(vmu, firstMemoryEgOnly, shortVector)
   }
-  def extendsSource2: Bool = isOpm && opmf6 === OPMFunct6.xunary0 && rs1(4, 1) === 3.U
-  def registerEmul(wide: Bool, narrow: Bool = false.B): UInt = {
-    // A fractional LMUL still fits in one register after doubling. For
-    // integer LMUL compute both neighbours before decoding the operand.
+  def registerEmul(wide: Bool): UInt = {
+    // A fractional LMUL still fits in one register after doubling.
     val mag = vconfig.vtype.vlmul_mag
-    val smaller = Mux(mag.orR, mag - 1.U, 0.U)
-    val adjusted = Mux(wide === narrow, mag, Mux(wide, mag +& 1.U, smaller))
-    Mux(vconfig.vtype.vlmul_sign && mag.orR, 0.U, adjusted)
+    Mux(vconfig.vtype.vlmul_sign, 0.U, mag +& wide)
+  }
+  def source2Emul: UInt = {
+    // The extension selector names the ratio, not a vector source.
+    val extend = funct3 === OPMVV && opmf6 === OPMFunct6.xunary0 && rs1(4, 2) === 1.U
+    val mag = vconfig.vtype.vlmul_mag
+    val smaller = Mux(rs1(1), Mux(mag.orR, mag - 1.U, 0.U), (mag === 3.U).asUInt)
+    Mux(reads_vs2_mask || vconfig.vtype.vlmul_sign, 0.U, Mux(extend, smaller, mag +& wide_vs2))
   }
   val reduction = Bool()      // accumulates into vd[0]
   val scalar_to_vd0 = Bool()  // mv scalar to vd[0]

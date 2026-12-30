@@ -332,7 +332,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
     val dis_tail         = dis_next_eidx === dis_vl
     val vdEmul = Mux(dis_inst.writes_mask, 0.U, dis_inst.registerEmul(dis_inst.wide_vd))
     val vs1Emul = Mux(dis_inst.reads_vs1_mask, 0.U, dis_inst.registerEmul(false.B))
-    val vs2Emul = Mux(dis_inst.reads_vs2_mask, 0.U, dis_inst.registerEmul(dis_inst.wide_vs2, dis_inst.extendsSource2))
+    val vs2Emul = dis_inst.source2Emul
     val dis_eff_vl        = WireInit(dis_inst.vconfig.vl)
     val dis_increments_as_mask = (
       (!dis_inst.renv1 || dis_inst.reads_vs1_mask) &&
