@@ -167,12 +167,9 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
         core.io.format := format
         core.io.decode := decode
         val unit = Module(new SharedFiniteConvert)
-        val operandWord = input.rvs2_data(32 * lane + 31, 32 * lane)
-        val operandByte = input.rvs2_data(8 * lane + 7, 8 * lane)
-        val operandNibble = input.rvs2_data(4 * lane + 3, 4 * lane)
-        val operand = Mux(operandDecode, Mux(operandFP6, operandByte, operandNibble), operandWord)
-        val packedCvt = Mux(decode, nibble, word)
-        unit.io.src := RegEnable(Mux(packing, product, Mux(operandCvt, operand, packedCvt)), finiteFire)
+        val expand = Mux(operandCvt, operandDecode, decode)
+        val code = Mux(operandCvt && operandFP6, payload, nibble)
+        unit.io.src := RegEnable(Mux(packing, product, Mux(expand, code, word)), finiteFire)
         unit.io.factor := RegEnable(Mux(!packing && (operandCvt || scaled), core.io.factor, 127.U), finiteFire)
         unit.io.e2m1 := RegEnable(!operandCvt, finiteFire)
         unit.io.mode := RegEnable(Mux(operandCvt, operandMode, Mux(!packing && decode, 2.U, 0.U)), finiteFire)
@@ -238,10 +235,10 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
       nibbleMask, FillInterleaved(4, plannedActive.asUInt)))
     val enables = if (hasOperandCvt) {
       val mode = EvuNative.operandMode(plan.bits.scalar)
-      val length = EvuNative.operandCount(plan.bits.scalar)
-      val nbytes = Mux(EvuNative.expands(mode), length << 2, Mux(mode(2), length, (length +& 1.U) >> 1))
+      val operandMask = Mux(EvuNative.expands(mode), FillInterleaved(4, plannedActive.asUInt),
+        Mux(mode(2), plannedActive.asUInt, nibbleMask))
       val scale = EvuNative.isScaleOp(plan.bits.funct3, plan.bits.funct6)
-      Mux(scale, 1.U, Mux(descriptor, VecInit.tabulate(dLenB)(i => i.U < nbytes).asUInt, ordinaryMask))
+      Mux(scale, 1.U, Mux(descriptor, operandMask, ordinaryMask))
     } else ordinaryMask
     val savedEnable = RegEnable(enables, plan.valid)
     io.write.bits.mask := FillInterleaved(8, savedEnable)
@@ -260,27 +257,25 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   }
   if (hasOperandCvt) {
     val outMode = EvuNative.operandMode(output.bits.scalar)
-    val outCount = EvuNative.operandCount(output.bits.scalar)
+    require(earlyByteEnable)
     val fp6 = outMode(2)
     val decode = EvuNative.expands(outMode)
     // WEM preserves every untouched byte. Only the upper half of an odd
     // final byte needs old D; never select an unrequested operand.
+    val old = Mux(output.bits.eidx(4), output.bits.rvd_data(127,64), output.bits.rvd_data(63,0))
     val nibbles = VecInit.tabulate(8) { b =>
-      val oldHigh = output.bits.rvd_data(8 * b + 7, 8 * b + 4)
-      val high = Mux(outCount === (2 * b + 1).U, oldHigh, results(2 * b + 1)(3, 0))
+      val oddEnd = active(2*b) && !active(2*b + 1)
+      val high = Mux(oddEnd, old(8 * b + 7, 8 * b + 4), results(2 * b + 1)(3, 0))
       Cat(high, results(2 * b)(3, 0))
     }.asUInt
     val bytes = VecInit(results.map(_(7,0))).asUInt
-    val nbytes = Mux(decode, outCount << 2, Mux(fp6, outCount, (outCount +& 1.U) >> 1))
     val scaleCode = MxScaleCode(makeScale, input.rvs2_data(31, 0), EvuNative.mode(input.scalar))
     when(EvuNative.isScaleOp(output.bits.funct3, output.bits.funct6)) {
       io.write.bits.data := scaleCode
-      if (!earlyByteEnable) io.write.bits.mask := "hff".U
       io.set_fflags.bits := 0.U
     }.elsewhen(EvuNative.isConvertOp(output.bits.funct3, output.bits.funct6)) {
-      io.write.bits.data := Mux(decode, results.asUInt, Mux(fp6, bytes, nibbles))
-      if (!earlyByteEnable) io.write.bits.mask := FillInterleaved(8, VecInit((0 until dLenB).map(i => i.U < nbytes)).asUInt)
-      io.set_fflags.bits := (0 until 16).map(i => Mux(i.U < outCount, flags(i), 0.U)).reduce(_ | _)
+      // Only bytes 0..7 or 8..15 are enabled on each packed issue.
+      io.write.bits.data := Mux(decode, results.asUInt, Mux(fp6, bytes, Fill(2, nibbles)))
     }
   }
   io.set_vxsat := false.B

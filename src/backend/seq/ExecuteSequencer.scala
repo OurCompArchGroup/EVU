@@ -132,7 +132,9 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   }
   private def lowpMatch(op: BackendIssueInst, pred: EvuLowPrecision.Entry => Boolean): Bool =
     op.funct3 === OPIVV && lowpEntries.filter(pred).map(_.matches(op.funct6, op.rs1)).foldLeft(false.B)(_ || _)
-  val lowPrecision = lowpMatch(inst, _ => true)
+  private val hasOperandCvt = EvuNative.supportsConversion(supported_insns)
+  private val operandCvt = hasOperandCvt.B && EvuNative.isConvertOp(inst.funct3, inst.funct6)
+  val lowPrecision = lowpMatch(inst, _ => true) || operandCvt
   private val packedSource = lowpMatch(inst, _.sourceBits == 4)
   private val packedDestination = lowpMatch(inst, _.destinationBits == 4)
   private val amaxCapable = !reductionOnly && dLen == 512 && supported_insns.exists(i =>
@@ -223,7 +225,9 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   val slide_source_valid = slide_source_index < inst.vconfig.vtype.vlMax
   val renv2    = Mux(rgather_ix, head, inst.renv2) && (!inst.reduction || (!acc_fold && !acc_merge)) &&
     (!aligned_slide || slide_source_valid)
-  val renvd    = inst.renvd && (usesRvd && !unusedOperands(2)).B
+  val eidx_tail = next_eidx === eff_vl
+  // An odd packed length reads old D only for its last high nibble.
+  val renvd    = inst.renvd && (usesRvd && !unusedOperands(2)).B && (!operandCvt || eidx_tail)
   val renvm    = inst.renvm && (!restrictedInteger && !unusedOperands(3)).B
   for (i <- unusedOperands) {
     val requested = Seq(io.dis.bits.renv1, io.dis.bits.renv2, io.dis.bits.renvd, io.dis.bits.renvm)
@@ -240,7 +244,6 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   io.e0Read(2) := valid && renvd && vs3_eew === 2.U && scalarOperation
 
   val use_wmask = !inst.vm && sets_wmask
-  val eidx_tail = next_eidx === eff_vl
   val tail      = Mux(inst.reduction && usesAcc.B, acc_direct || (acc_fold && acc_last), eidx_tail)
   // A successor can reserve the owner only behind a resident final fold.
   // Ordinary vector tail comparison must not drive the enqueue of every IQ.
@@ -344,6 +347,18 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
         dis_vs2_eew := source
         dis_vd_eew := log2Ceil(entry.destinationBits.max(8) / 8).U
         if (!entry.isConversion) dis_vs1_eew := source
+      }
+    }
+    if (hasOperandCvt) {
+      // At most 32 sub-byte/byte elements: the narrow side always stays in
+      // the first EG. The FP32 side advances one EG per 16 elements.
+      when(EvuNative.isConvertOp(dis_inst.funct3, dis_inst.funct6)) {
+        when(EvuNative.expands(EvuNative.operandMode(dis_inst.rs1_data))) {
+          dis_vs2_eew := 0.U
+        }.otherwise {
+          dis_vd_eew := 0.U
+          dis_vs3_eew := 0.U
+        }
       }
     }
     val dis_widths = Seq(

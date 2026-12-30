@@ -16,6 +16,8 @@ object EvuNative {
   // Private conversion funct6 = 0001BD. The ordinary decoder, second
   // dispatch, IQ and prefetcher all see the same source enables.
   private val convertBase = 4
+  def supportsConversion(insns: Seq[VectorInstruction]): Boolean = insns.exists(i =>
+    i.props.contains(F3(descriptorFunct3.U(3.W))) && i.props.contains(F6(convertBase.U(6.W))))
   def usesDescriptor(funct3: UInt): Bool = funct3 === descriptorFunct3.U
   def isDotOp(funct3: UInt, funct6: UInt): Bool = usesDescriptor(funct3) && funct6 === dotSlot.U
   def isScaleOp(funct3: UInt, funct6: UInt): Bool = usesDescriptor(funct3) && funct6 === scaleSlot.U
@@ -47,7 +49,6 @@ object EvuNative {
     val m = mode(desc)
     Mux(m >= 27.U, m(3, 0) - 3.U, m(2, 0))
   }
-  def operandCount(desc: UInt): UInt = desc(20, 16)
   def dotCount(desc: UInt): UInt = desc(21, 16)
   def expands(mode: UInt): Bool = Mux(mode(3), mode(0), mode(1))
 

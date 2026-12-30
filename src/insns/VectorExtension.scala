@@ -49,7 +49,8 @@ object VectorExtension {
     Block(None, 32, None)) // NVFP4
 
   /** Lower into the existing FU fields; legality is independent of VL=0.
-    * Block FUs see one 512-bit issue with a separate logical element count.
+    * DOT and SCALE consume one issue. Conversions stream their actual VL;
+    * a G32 q/4 conversion takes two issues on the same 16 FP32 lanes.
     */
   def decode(in: VectorIssueInst, out: VectorIssueInst, half: Bool): Bool = {
     val group = in.bits(31,25)
@@ -107,14 +108,14 @@ object VectorExtension {
     val fields = Mux(blockOp, Cat(slot, b, 7.U(3.W)), Mux1H(tags.toSeq))
     out.bits := Cat(fields(13,8), !masked, in.rs2, fields(7,0), in.rd, VectorConsts.opcVector)
     out.scalarVrfSource := scaled || broadcast
-    out.vconfig.vl := Mux(blockOp, 16.U, vl)
+    out.vconfig.vl := Mux(group === dot.U || scale, 16.U, vl)
     out.rs1_data := Mux(line, Cat(index(2,0), index, index(1,0), arg),
       Cat(Mux(scale, 1.U, vl(7,0)), mode, 7.U(3.W), b))
     out.rm := 0.U // fixed RNE, including EXP2
     val lengthOK = MuxCase(true.B, Seq(
       amax -> (vl === 64.U), line -> (vl === 16.U),
       (group === dot.U && sub >= 4.U && sub <= 6.U) -> (vl === 32.U),
-      (group === dot.U && sub < 4.U) -> (vl <= 32.U),
+      ((group === dot.U && sub < 4.U) || (scaled && sub === 1.U)) -> (vl <= 32.U),
       (blockOp && !scale) -> (vl <= 16.U)))
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
     // Same-width lanes can read their own destination. A broadcast captures

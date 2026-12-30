@@ -174,7 +174,8 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
   operation := 0.U.asTypeOf(operation)
   operation.vat := cmd.jobId
   operation.bits := Mux(isMemory, EvuSaturnMemory.encode(cmd), Mux(native, EvuNative.encode(cmd), vectorBits))
-  operation.vconfig.vl := Mux(native, (p.dlenBits / 32).U, localVl)
+  val oneIssue = native && (EvuNative.isDotMode(nativeMode) || EvuNative.isScaleMode(nativeMode))
+  operation.vconfig.vl := Mux(oneIssue, (p.dlenBits / 32).U, localVl)
   operation.scalarVrfSource := cmd.aux(5) || EvuLowPrecision.scaled(cmd.opcode) || nativeScale
   operation.vconfig.vtype.vill := io.vill
   operation.vconfig.vtype.vma := io.vma
