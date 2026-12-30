@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R7, experimental)
+## Small-core RVV port (R8, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -26,9 +26,7 @@ segment transfers or direct CUTE TR/ACC access are provided by this port.
 [Standard FP conversions](src/exu/fp/FPConv.scala) share one I32/U32 ↔ FP32
 datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
 override rounding on that operation only. The core supplies a legal `frm`.
-BF16 widening and narrowing work independently of `half`. To compute BF16
-EXP2 at RNE, widen to FP32, run `evu.exp2`, then narrow. Double LMUL for
-the middle step and preserve VL. The intermediate and its flags are visible.
+BF16 widening and narrowing work independently of `half`.
 
 Equal-width FP16/FP32 supports all eight fused multiply-add variants in VV
 and VF form, plus reverse scalar subtract. Narrowing shifts and clips accept
@@ -41,9 +39,15 @@ reads of v0. This restriction also applies at VL=0.
 F7 is hexadecimal. Rounding is fixed RNE where applicable. Unless listed below,
 use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
 
-- EXP2 uses FP16 (e16, mf2–m8, `half=1`) or FP32 (e32, m1–m8). BF16 add/mul
-  use e16, mf2–m8 independently of `half`. Both allow in-place operation and
-  restart. Packed BF16 also accepts e32/m1 with `vstart=0`.
+- `evu.exp2` uses FP16 (e16, mf2–m8, `half=1`) or FP32 (e32, m1–m8).
+  `evu.exp2.bf16` and BF16 add/mul use e16, mf2–m8 independently of `half`.
+  All allow in-place operation and restart. Only BF16 add/mul also have a
+  packed e32/m1 form with `vstart=0`.
+- [BF16 EXP2](src/exu/fp/FPExp2.scala) returns the BF16 bits and accrued flags
+  of widening to FP32, applying the existing FP32 EXP2, and narrowing to BF16
+  at RNE. No intermediate register group or configuration change is visible.
+  Keep the expanded sequence if the next operation consumes FP32. For that
+  sequence, double LMUL in the middle and split BF16 m8 into smaller groups.
 - FP32 broadcast uses e32, m1–m8. Align D and S2 to LMUL. S1 can be any single
   vector register, even inside D. Its first word is captured once. A restart
   could read an overwritten word, so `vstart` must be zero.
@@ -51,7 +55,7 @@ use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
 
 | F7 | Operation | Operand contract |
 | --- | --- | --- |
-| 12 / 13 | BF16 add/mul, E4M3FN product to FP32, EXP2, FP32 add/sub/mul/max with S1[0] | Bit 25 = vm. Masked lanes retain D and raise no flags. EXP2 requires S1=0 and approximates 2^x. |
+| 12 / 13 | BF16 add/mul, E4M3FN product to FP32, EXP2, FP32 add/sub/mul/max with S1[0] | Bit 25 = vm. Masked lanes retain D and raise no flags. EXP2 (F3=3) uses S1 as a selector: 0 for FP16/FP32, 1 for BF16 at e16 only. Other selectors are reserved. |
 | 14 | RAW conversion, SCALE, AMAX | S1 encodes format or quarter. SCALE converts abs(S2[0]) to one UE8M0 byte without changing VL. AMAX reduces four groups of 16. |
 | 15 / 16 | MX encode / decode | S1 byte 0 supplies the scale. F3 selects the format. |
 | 17 | Block dot | Read D words 0/1/2 for FP32 seed and two scale bytes. Update only word 0. |
@@ -66,6 +70,13 @@ maximum. Set `frm` to RNE for equivalent rounding on ordinary FP arithmetic.
 vsetvli t0, a0, e32, m1, tu, mu
 evu.broadcast 1, 4, 1, 3, 1   # v4[i] = v1[i] - v3[0] under v0.t
 evu.exp2 5, 4, 1              # v5[i] = 2^v4[i] under v0.t
+```
+
+For a separate BF16 stream already in v4:
+
+```asm
+vsetvli t0, a0, e16, m1, tu, mu
+evu.exp2.bf16 16, 4           # v16 <- exp2(v4), word 0x2640b80b
 ```
 
 ## External accelerator (ABI 2)
@@ -160,6 +171,12 @@ choosing an engine.
 **Update this section in every PR.** Record the measured revision, configuration,
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
+
+R8 Y (`a84ace1`, 2026-12-30): local DC at the same 400 ps constraints as Q
+below. Frontend +0.008 ps, memory walk +0.017 ps, EXP2 sequencer +0.125 ps.
+The 512-bit EXP2 EXU has **−23.384 ps** setup slack (TNS −40.69 ns, 2,701
+violating endpoints), from format selection into the first coefficient lookup.
+Whole `EvuRvvTop` with 32 CM2 banks is pending.
 
 R6 Q (`EvuRvvTop`, RTL `c6d2262`, 2026-12-30): DC H300 ULVT, TT 0.85 V /
 85 °C, zero wire load, 32 CM2 banks, 100 ps setup uncertainty, 50 ps I/O.
