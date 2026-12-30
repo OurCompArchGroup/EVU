@@ -1,10 +1,11 @@
 # EVU
 
-## Small-core RVV port (R8, experimental)
+## Small-core RVV port (R9, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
-DLEN 512). [RvvFrontend](src/frontend/RvvFrontend.scala) owns the vector CSRs.
+DLEN 512). [RvvFrontend](src/frontend/RvvFrontend.scala) decodes each request;
+the top commits vector state when the core accepts the response.
 [RvvDecode](src/frontend/RvvDecode.scala) lists the supported OP-V subset;
 this is not a complete Zve32f implementation. Export with `make -C EVU rvv-rtl`
 in an XSAI checkout. The matching project NEMU profile is `CONFIG_EVU_RVV`.
@@ -12,6 +13,10 @@ in an XSAI checkout. The matching project NEMU profile is `CONFIG_EVU_RVV`.
 Submit only irrevocable instructions. Read `operands` to supply scalar operands,
 including raw FLEN=32 bits. Retire responses in order and accrue `flags` on the
 core. A younger command may write the VRF before an older one completes.
+One successful `vset*` may overlap outstanding work. Younger operations take
+the new configuration; `state` reports the retired configuration. The core
+must respect scalar dependencies on the returned VL. CSR accesses, faults,
+scalar reads and memory walks still serialize with pending commands.
 Assert `drain` before interrupts, debug, state saves or an external observer
 that needs the results. It blocks new requests immediately. Keep serving memory
 and accepting responses until `!busy`. This drains accepted work; it does not
@@ -27,6 +32,13 @@ segment transfers or direct CUTE TR/ACC access are provided by this port.
 datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
 override rounding on that operation only. The core supplies a legal `frm`.
 BF16 widening and narrowing work independently of `half`.
+
+`vfwmaccbf16.vv` and `.vf` use the [FP32 FMA](src/exu/fp/FPFMAPipe.scala)
+for a single rounding of BF16 × BF16 + FP32. Use e16, mf2 through m4,
+`vstart=0`, and a double-width destination disjoint from both narrow sources.
+For `.vf`, supply a NaN-boxed BF16 scalar. Both forms support masking and
+require neither `half` nor CUSTOM-0. FP32 `vfrec7`, `vfrsqrt7` and `vfclass`
+process a row at a time; only active lanes contribute flags.
 
 Equal-width FP16/FP32 supports all eight fused multiply-add variants in VV
 and VF form, plus reverse scalar subtract. Narrowing shifts and clips accept
@@ -60,6 +72,11 @@ use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
 | 15 / 16 | MX encode / decode | S1 byte 0 supplies the scale. F3 selects the format. |
 | 17 | Block dot | Read D words 0/1/2 for FP32 seed and two scale bytes. Update only word 0. |
 | 18 / 19 | PACK.line | For i={bit 25,F3}, use source group i%4, S1 word i and destination slot i%8. |
+
+Block dot computes one result in the VRF. Its FP32 rounding boundaries are
+the group sum, each scale multiplication and the final seed addition. A
+scaled CUTE tile can implement a projection with its own numerical contract;
+it is not a transparent replacement for this instruction.
 
 Example using [GNU assembler macros](software/evu-rvv.inc) with numeric vector
 registers. `v0` holds the predicate; `v3[0]` holds a previously computed FP32
@@ -171,6 +188,13 @@ choosing an engine.
 **Update this section in every PR.** Record the measured revision, configuration,
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
+
+R9 E (`ecb0806`, 2026-12-30): local DC with the same 400 ps constraints.
+The BF16 widening accumulator shares the FP32 FMA EXU (28,380 µm²,
+−29.146 ps setup, 3,845 violations, versus −25.039 ps before). The DIV EXU
+with row estimates is 11,038 µm² (+2,872), +0.003 ps. The frontend with
+retirement and the engine boundary exposed has +0.009 ps. E retains block
+dot. The 32-CM2 whole run for E is queued behind Y; see Q for older data.
 
 R8 Z (`aef2830`, 2026-12-30): local DC at the same 400 ps constraints as Q
 below. Frontend +0.008 ps, memory walk +0.017 ps, EXP2 sequencer +0.125 ps.
