@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R10, experimental)
+## Small-core RVV port (R11, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -9,6 +9,9 @@ the top commits vector state when the core accepts the response.
 [RvvDecode](src/frontend/RvvDecode.scala) lists the supported OP-V subset;
 this is not a complete Zve32f implementation. Export with `make -C EVU rvv-rtl`
 in an XSAI checkout. The matching project NEMU profile is `CONFIG_EVU_RVV`.
+For direct elaboration, use `VectorParams.rvv(ep)` with the Packed profile
+as in [EvuRvvMain](src/area/EvuRvvMain.scala). `VectorParams(ep)` builds the
+external ABI 2 topology instead.
 
 Submit only irrevocable instructions. Read `operands` to supply scalar operands,
 including raw FLEN=32 bits. Retire responses in order and accrue `flags` on the
@@ -70,7 +73,7 @@ use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
 | 12 / 13 | BF16 add/mul, E4M3FN product to FP32, EXP2, FP32 add/sub/mul/max with S1[0] | Bit 25 = vm. Masked lanes retain D and raise no flags. EXP2 (F3=3) uses S1 as a selector: 0 for FP16/FP32, 1 for BF16 at e16 only. Other selectors are reserved. |
 | 14 | RAW conversion, SCALE, AMAX | S1 encodes format or quarter. SCALE converts abs(S2[0]) to one UE8M0 byte without changing VL. AMAX reduces four groups of 16. |
 | 15 / 16 | MX encode / decode | S1 byte 0 supplies the scale. F3 selects the format. |
-| 17 | Block dot | Read D words 0/1/2 for FP32 seed and two scale bytes. Update only word 0. |
+| 17 | Retired | All F3 values trap as illegal instructions, even with VL=0. |
 | 18 / 19 | PACK.line | For i={bit 25,F3}, use source group i%4, S1 word i and destination slot i%8. |
 
 MXINT4 **q/4** (`15/1`, `16/1`) accepts up to 32 elements sharing one
@@ -87,10 +90,10 @@ evu.mx EVU_MXINT4_QDIV4, 3, 1, 2     # 32 FP32 in v1 -> 16 bytes in v3
 evu.mx EVU_MXINT4_QDIV4, 5, 3, 2, 1  # same scale -> 32 FP32 in v5
 ```
 
-Block dot computes one result in the VRF. Its FP32 rounding boundaries are
-the group sum, each scale multiplication and the final seed addition. A
-scaled CUTE tile can implement a projection with its own numerical contract;
-it is not a transparent replacement for this instruction.
+The RVV port has no block dot unit. Recompile old projection code for its
+target and check rounding and flags. Scaled matrix instructions do not
+necessarily round at the same points as the retired operation. The separate
+ABI 2 Matrix and Packed profiles below still implement block dot.
 
 Example using [GNU assembler macros](software/evu-rvv.inc) with numeric vector
 registers. `v0` holds the predicate; `v3[0]` holds a previously computed FP32
@@ -108,6 +111,19 @@ For a separate BF16 stream already in v4:
 ```asm
 vsetvli t0, a0, e16, m1, tu, mu
 evu.exp2.bf16 16, 4           # v16 <- exp2(v4), word 0x2640b80b
+```
+
+For an unmasked BF16 input and an FP32 consumer, keep `e32/m1` for a
+chunk of at most 128 elements. Use disjoint registers and RNE. This avoids
+switching `vtype` for the conversion. Rounding the exponent to BF16 and
+then widening it would lose precision.
+
+```asm
+vsetvli t0, a0, e32, m1, tu, mu
+vle16.v v4, (a1)
+evu.raw EVU_BF16, 8, 4, 1    # BF16 -> FP32
+evu.exp2 16, 8               # FP32 -> FP32
+vse32.v v16, (a2)
 ```
 
 ## External accelerator (ABI 2)
@@ -202,6 +218,14 @@ choosing an engine.
 **Update this section in every PR.** Record the measured revision, configuration,
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
+
+R11 C (`2dc0e55`, 2026-12-30): small-core port without block dot. Local DC,
+H300 ULVT TT 0.85 V / 85 °C, zero wire load, 400 ps, 100 ps setup uncertainty,
+50 ps I/O. BF16 conversion sequencer 1,867 → 1,870 µm² (+0.021 ps setup).
+DIV/SQRT EXU 11,052 µm² (+0.008 ps); adding the VRF grant logic to the cut
+leaves less than 0.001 ps slack. These cuts exclude SRAM and physical wiring.
+The unchanged FMA EXU still has −29.146 ps. Whole C with 32 CM2 banks is
+queued after R9 E.
 
 R10 H (`3e26644`, 2026-12-30): local DC, H300 ULVT TT 0.85 V / 85 °C,
 zero wire load, 400 ps, 100 ps setup uncertainty, 50 ps I/O. Packed conversion
