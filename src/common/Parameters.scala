@@ -29,8 +29,14 @@ object LowpPath {
   val names = Seq(Convert, Misc)
 }
 
-/** One EVU execution topology. Backend, FU and EXU exports share this list. */
-case class VectorParams(evu: EvuParams) {
+object VectorParams {
+  /** External ABI 2 uses the profile advertised by its capability CSR. */
+  def apply(evu: EvuParams): VectorParams = new VectorParams(evu, rvvPort = false)
+  def rvv(evu: EvuParams): VectorParams = new VectorParams(evu, rvvPort = true)
+}
+
+/** The port owns the ISA. There is no independent toggle for individual FUs. */
+final class VectorParams private (val evu: EvuParams, val rvvPort: Boolean) {
   // The command table row is the execution age tag (VAT).
   val vatSz = log2Ceil(evu.commandDepth)
   val debugVrf = evu.enableDifftest
@@ -45,7 +51,7 @@ case class VectorParams(evu: EvuParams) {
     def path(name: String, fus: FunctionalUnitFactory*) =
       VXIssuePathParams(name, fus)
     val misc = Seq(FPBF16ConvertFactory, FPBF16ArithmeticFactory) ++
-      Option.when(evu.profile.hasMatrixOps)(FPMatrixBlockDotFactory) ++
+      Option.when(!rvvPort && evu.profile.hasMatrixOps)(FPMatrixBlockDotFactory) ++
       Option.when(evu.profile.hasPackedProduct)(FPPackedE4M3ProductFactory)
     Seq(
       path("int", IntegerPipeFactory, ShiftPipeFactory, BitwisePipeFactory, PermuteUnitFactory, IntegerMultiplyFactory),

@@ -22,7 +22,7 @@ object EvuRvvMain {
     val area = DisableMonitors { p => LazyModule(new EvuAreaTop(ep)(p)) }(base)
     implicit val p: Parameters = EvuVectorParameters(base.alterPartial {
       case TileVisibilityNodeKey => area.evu.visibilityNode
-    }, VectorParams(ep))
+    }, VectorParams.rvv(ep))
     ChiselStage.emitSystemVerilogFile(new EvuRvvTop, args = Array("--split-verilog", "--target-dir", target),
       firtoolOpts = Array("-O=release", "--disable-all-randomization", "--strip-debug-info", "--lowering-options=locationInfoStyle=none"))
   }

@@ -8,7 +8,7 @@ import xiangshan.evu.insns.FEXP2_V
 
 /** CUSTOM-0 in the single-VRF profile. The instruction supplies all register
   * indices. No scalar register file access, second vtype or hidden scale CSR.
-  * The three-bit format ordinal is shared by both MX directions, SCALE and DOT.
+  * Both MX directions share the format ordinal. SCALE supports the first four.
   */
 object VectorExtension {
   // Arithmetic owns funct6 0x09. Bit 25 is vm for every lane operation.
@@ -17,7 +17,7 @@ object VectorExtension {
   private val unary = 0x14
   private val quantize = 0x15
   private val expand = 0x16
-  private val dot = 0x17
+  // 0x17 is retired. Keep it routed here so it traps even with VL=0.
   private val pack = 0x18 // bit 25 is line[3]
   def owns(word: UInt): Bool = word(6,0) === 0x0b.U && word(31,26) >= arithmetic.U && word(31,26) <= (pack >> 1).U
 
@@ -33,23 +33,18 @@ object VectorExtension {
 
   // A format either has a dedicated lowp tag or uses a block mode. Bind the
   // former by actual format and direction, independently of the ABI 2 opcode.
-  private case class Storage(raw: Option[Int], enc: Int, dec: Int)
-  private case class Block(storage: Option[Storage], dotMode: Int, scaleMode: Option[Int])
-  private def common(fmt: Int) = Storage(Some(fmt), 0, 0)
-  private def block(enc: Int, dec: Int) = Storage(None, enc, dec)
-  private val raw = (0 to 5).map(common) ++ Seq(block(16,18), block(17,19))
+  private sealed trait Storage
+  private case class Direct(format: Int) extends Storage
+  private case class Descriptor(enc: Int, dec: Int) extends Storage
+  private val raw = (0 to 5).map(Direct(_)) ++ Seq(Descriptor(16,18), Descriptor(17,19))
   private val mx = Seq(
-    Block(Some(common(4)), 33, Some(40)), // MXFP4
-    Block(Some(block(29,30)), 34, Some(41)), // MXINT4 q/4
-    Block(Some(common(3)), 35, Some(42)), // MXE5M2
-    Block(Some(common(2)), 36, Some(43)), // MXE4M3
-    Block(Some(block(27,28)), 24, None), // MXINT4 q
-    Block(Some(block(20,22)), 25, None), // MXE2M3
-    Block(Some(block(21,23)), 26, None), // MXE3M2
-    Block(None, 32, None)) // NVFP4
+    Direct(4), Descriptor(29,30), Direct(3), Direct(2), // MXFP4, MXINT4 q/4, MXE5M2, MXE4M3
+    Descriptor(27,28), Descriptor(20,22), Descriptor(21,23)) // MXINT4 q, MXE2M3, MXE3M2
+  private val scaleModes = Seq(EvuNative.mxFp4Scale, EvuNative.mxInt4Q2Scale,
+    EvuNative.mxE5M2Scale, EvuNative.mxE4M3Scale)
 
   /** Lower into the existing FU fields; legality is independent of VL=0.
-    * DOT and SCALE consume one issue. Conversions stream their actual VL;
+    * SCALE consumes one issue. Conversions stream their actual VL;
     * a G32 q/4 conversion takes two issues on the same 16 FP32 lanes.
     */
   def decode(in: VectorIssueInst, out: VectorIssueInst, half: Bool): Bool = {
@@ -66,22 +61,22 @@ object VectorExtension {
     val amax = group === unary.U && sub === 4.U && arg < 4.U
     val line = group(6,1) === (pack >> 1).U
     val index = Cat(group(0), sub)
-    val scale = group === unary.U && sub === 2.U && arg < 4.U
+    val scale = group === unary.U && sub === 2.U && arg < scaleModes.size.U
     val scaled = group.isOneOf(quantize.U, expand.U)
     val binaryOp = lane && sub < 3.U
     // Post-reduction broadcast reads vS1[0]. It is not a scalar FP register.
     val broadcast = lane && sub >= 4.U
-    val twoSources = binaryOp || broadcast || scaled || group === dot.U
+    val twoSources = binaryOp || broadcast || scaled
     val tags = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
     val modes = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
     def tag(hit: Bool, f6: Int, f3: Int, s1: UInt): Unit =
       tags += hit -> Cat(f6.U(6.W), s1.pad(5), f3.U(3.W))
-    def convert(hit: Bool, storage: Storage, decode: Boolean, scaled: Boolean): Unit = storage.raw match {
-      case Some(fmt) =>
+    def convert(hit: Bool, storage: Storage, decode: Boolean, scaled: Boolean): Unit = storage match {
+      case Direct(fmt) =>
         val Seq(e) = EvuLowPrecision.entries.filter(e => e.isConversion && e.format == fmt &&
           e.decode == decode && e.scaled == scaled)
         tag(hit, e.funct6, 0, e.subop.map(_.U).getOrElse(arg))
-      case None => modes += hit -> (if (decode) storage.dec else storage.enc).U(8.W)
+      case Descriptor(enc, dec) => modes += hit -> (if (decode) dec else enc).U(8.W)
     }
     for ((op, i) <- Seq(EvuLowPrecision.bf16AddFunct6, EvuLowPrecision.bf16MulFunct6,
       EvuLowPrecision.packedProductFunct6).zipWithIndex) tag(binaryOp && sub === i.U, op, 0, arg)
@@ -89,13 +84,10 @@ object VectorExtension {
     for ((fmt, i) <- raw.zipWithIndex; dir <- 0 to 1)
       convert(group === unary.U && sub === dir.U && arg === i.U, fmt, dir == 1, false)
     for ((fmt, i) <- mx.zipWithIndex) {
-      fmt.storage.foreach { s =>
-        convert(group === quantize.U && sub === i.U, s, false, true)
-        convert(group === expand.U && sub === i.U, s, true, true)
-      }
-      modes += (group === dot.U && sub === i.U) -> fmt.dotMode.U(8.W)
-      fmt.scaleMode.foreach(m => modes += (scale && arg === i.U) -> m.U(8.W))
+      convert(group === quantize.U && sub === i.U, fmt, false, true)
+      convert(group === expand.U && sub === i.U, fmt, true, true)
     }
+    for ((m, i) <- scaleModes.zipWithIndex) modes += (scale && arg === i.U) -> m.U(8.W)
     tag(exp && arg === 0.U, 19, 1, FEXP2_V.selector.U)
     tag(bfExp, 19, 1, FEXP2_V.bf16Selector.U)
     tag(amax, 62, 0, arg)
@@ -103,19 +95,17 @@ object VectorExtension {
     val mode = Mux1H(modes.toSeq)
     val blockOp = modes.map(_._1).reduce(_ || _)
     val b = Mux(twoSources, arg, 0.U)
-    val slot = MuxCase(Cat(1.U(4.W), EvuNative.usesScaleByte(mode), EvuNative.preservesNibble(mode, vl)),
-      Seq((group === dot.U) -> 0.U, scale -> 1.U))
+    val slot = EvuNative.conversionSlot(mode, vl, scale)
     val fields = Mux(blockOp, Cat(slot, b, 7.U(3.W)), Mux1H(tags.toSeq))
     out.bits := Cat(fields(13,8), !masked, in.rs2, fields(7,0), in.rd, VectorConsts.opcVector)
     out.scalarVrfSource := scaled || broadcast
-    out.vconfig.vl := Mux(group === dot.U || scale, 16.U, vl)
+    out.vconfig.vl := Mux(scale, 16.U, vl)
     out.rs1_data := Mux(line, Cat(index(2,0), index, index(1,0), arg),
       Cat(Mux(scale, 1.U, vl(7,0)), mode, 7.U(3.W), b))
     out.rm := 0.U // fixed RNE, including EXP2
     val lengthOK = MuxCase(true.B, Seq(
       amax -> (vl === 64.U), line -> (vl === 16.U),
-      (group === dot.U && sub >= 4.U && sub <= 6.U) -> (vl === 32.U),
-      ((group === dot.U && sub < 4.U) || (scaled && sub === 1.U)) -> (vl <= 32.U),
+      (scaled && sub === 1.U) -> (vl <= 32.U),
       (blockOp && !scale) -> (vl <= 16.U)))
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
     // Same-width lanes can read their own destination. A broadcast captures

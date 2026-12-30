@@ -96,4 +96,13 @@ class EvuConfigRulesSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
       units.count(_ == FPPackedE4M3ProductFactory) shouldBe (if (packedEnabled) 1 else 0)
     }
   }
+
+  it should "keep the packed conversion and product paths but omit block dot on the RVV port" in {
+    val packed = EvuParams(enable = true, profile = EvuProfile.Packed)
+    val legacy = VectorParams(packed).issuePaths.flatMap(_.fus)
+    val rvv = VectorParams.rvv(packed).issuePaths.flatMap(_.fus)
+    rvv shouldBe legacy.filterNot(_ == FPMatrixBlockDotFactory)
+    rvv should contain (FPLowpConvertFactory(true))
+    rvv should contain (FPPackedE4M3ProductFactory)
+  }
 }

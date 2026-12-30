@@ -62,10 +62,12 @@ object EvuNative {
       vd =/= desc(4, 0) && vd =/= vs2
   }
 
+  def conversionSlot(m: UInt, vl: UInt, scale: Bool): UInt = Mux(scale, scaleSlot.U,
+    Cat((convertBase >> 2).U(4.W), usesScaleByte(m), preservesNibble(m, vl)))
+
   def encode(cmd: EvuCommand): UInt = {
     val m = mode(cmd.base)
-    val convert = Cat((convertBase >> 2).U(4.W), usesScaleByte(m), preservesNibble(m, cmd.vl))
-    val slot = Mux(isDotMode(m), dotSlot.U, Mux(isScaleMode(m), scaleSlot.U, convert))
+    val slot = Mux(isDotMode(m), dotSlot.U, conversionSlot(m, cmd.vl, isScaleMode(m)))
     Cat(slot, true.B, cmd.vs2, cmd.base(4,0), descriptorFunct3.U(3.W), cmd.vd, VectorConsts.opcVector)
   }
 

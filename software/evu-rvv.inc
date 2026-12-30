@@ -18,7 +18,6 @@
 .equ EVU_MXINT4, 4
 .equ EVU_MXE2M3, 5
 .equ EVU_MXE3M2, 6
-.equ EVU_NVFP4, 7
 
 .macro _evu_check value:req, limit:req
   .if (\value) < 0 || (\value) >= (\limit)
@@ -79,10 +78,6 @@
   _evu_check \format, 7
   _evu_check \decode, 2
   _evu_word (0x15+(\decode)), \format, \d, \a, \scale, 2
-.endm
-.macro evu.dot format:req, d:req, a:req, b:req
-  _evu_check \format, 8
-  _evu_word 0x17, \format, \d, \a, \b, 2
 .endm
 .macro evu.pack d:req, a:req, descriptors:req, line:req
   _evu_check \line, 16

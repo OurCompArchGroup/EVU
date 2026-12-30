@@ -81,7 +81,7 @@ class RvvState(implicit p: Parameters) extends CoreBundle {
   * The commit unit owns the architectural state and serializes CSR accesses.
   */
 class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParams {
-  require(vParams.evu.profile == EvuProfile.Packed && eLen == 32 && vLen == 4096)
+  require(vParams.rvvPort && vParams.evu.profile == EvuProfile.Packed && eLen == 32 && vLen == 4096)
   val io = IO(new Bundle {
     val in = Input(new RvvRequest)
     val state = Input(new RvvState)
