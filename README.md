@@ -92,13 +92,12 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-**ABI 2 T (`63afa41`, YunSuan `3d82fba`): whole-unit DC pending.** The
-production RTL differs from C17 in `EvuDispatchAdapter` and `EvuVectorBackend`.
-The dispatch adapter alone measured +38.542 ps setup slack and 454.138 µm²
-at 400 ps. Packed XSAI passed 96 guest images against project NEMU `543b5a77`;
-60 timed workloads and 28 general timing points matched C17.
+**evu-v1: ABI 2 C17.** Use the matching XSAI `feat/evu-tmp` checkout and
+its pinned YunSuan `3d82fba`. Packed XSAI passed 96 guest images against
+the project NEMU reference (`543b5a77`): 77 workload and boundary cases,
+3 dependency cases and 16 general cases.
 
-**Last whole-unit measurement: C17** (EVU tree `dff6fb2`, XSTop archive
+**Whole-unit measurement: C17** (EVU tree `dff6fb2`, XSTop archive
 SHA-256 prefix `076f9b1ab58a64c0`). Packed `EvuTop`, 32 CM2 VRF banks,
 DC H300 ULVT at TT 0.85 V / 85 °C, ideal clock, zero wire load. Compiled at
 400 ps with 100 ps setup uncertainty and 50 ps I/O delays. The 500 ps row

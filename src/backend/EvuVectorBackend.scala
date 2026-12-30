@@ -4,7 +4,8 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xiangshan.evu.adapter.{EvuVectorParameters, EvuVectorSubsystem}
-import xiangshan.evu.common.{VectorConsts, VectorParams, VectorWrite}
+import xiangshan.evu.common.{OPIFunct6, VectorConsts, VectorParams, VectorWrite}
+import xiangshan.evu.insns.FEXP2_V
 
 object EvuSaturnMemory {
   def encode(cmd: EvuCommand): UInt = {
@@ -19,6 +20,14 @@ object EvuSaturnMemory {
     require(bits.getWidth == 32, "Saturn memory encoding must retain every instruction bit")
     bits
   }
+}
+
+object EvuSaturnGather {
+  def encodeImmediate(cmd: EvuCommand): UInt = Cat(
+    OPIFunct6.rgather.litValue.U(6.W),
+    Mux(cmd.aux(1), cmd.aux(0), true.B),
+    cmd.vs2, cmd.vs1, VectorConsts.OPIVI, cmd.vd, VectorConsts.opcVector
+  )
 }
 
 class EvuVectorBackendIO(p: EvuParams) extends Bundle {
@@ -80,15 +89,37 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
   private val immediatePending = RegInit(false.B)
 
   val isMemory = cmd.opcode === EvuOpcode.Load || cmd.opcode === EvuOpcode.Store
+  val isExp2 = cmd.opcode === EvuOpcode.Exp2
+  val isGatherImm = cmd.opcode === EvuOpcode.GatherImm
   val isSlide = EvuIsa.isSlide(cmd.opcode)
   val supportedWidth = EvuIsa.supportsElementWidth(cmd.opcode, cmd.sew)
-  private val (vector, vectorBits) = EvuSaturnEncoding.encode(cmd)
+  private val (vv, vvEncoding) = EvuVvEncoding.decode(cmd.opcode)
   private val math = EvuRvvMath.contains(cmd.opcode)
   private val lowp = EvuLowPrecision.contains(cmd.opcode)
   private val block = EvuBlock.contains(cmd.opcode)
   val native = p.profile.hasMatrixOps.B && EvuNative.contains(cmd.opcode)
-  private val recognized = vector || native || isMemory
-  when(io.command.fire) { assert(PopCount(Seq(vector, native, isMemory)) <= 1.U) }
+  private val vvBits = Cat(
+    vvEncoding(8, 3),
+    // Custom xv commands encode {mask-enable, vm} in aux[1:0].  Existing
+    // Saturn-routed commands leave aux[1] clear and therefore remain
+    // unmasked by default.
+    Mux(cmd.aux(1), cmd.aux(0), true.B),
+    cmd.vs2,
+    Mux(isExp2, FEXP2_V.selector.U(5.W), cmd.vs1),
+    vvEncoding(2, 0),
+    cmd.vd,
+    VectorConsts.opcVector
+  )
+  // Every accepted instruction has exactly one owner, including memory.
+  // Invalid commands complete locally and never issue the zero payload.
+  private val encodings = Seq(
+    vv -> vvBits, math -> EvuRvvMath.encode(cmd), lowp -> EvuLowPrecision.encode(cmd),
+    block -> EvuBlock.encode(cmd), native -> EvuNative.encode(cmd),
+    isSlide -> EvuSaturnSlide.encode(cmd), isGatherImm -> EvuSaturnGather.encodeImmediate(cmd),
+    isMemory -> EvuSaturnMemory.encode(cmd))
+  require(encodings.forall(_._2.getWidth == 32), "Each Saturn encoder must produce one 32-bit instruction")
+  private val recognized = encodings.map(_._1).reduce(_ || _)
+  when(io.command.fire) { assert(PopCount(encodings.map(_._1)) <= 1.U) }
 
   // Invalid, retired and unsupported commands must complete with an error,
   // even at VL=0. They must not wait for a removed special execution path.
@@ -170,7 +201,7 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
   val operation = decoded.bits.operation
   operation := 0.U.asTypeOf(operation)
   operation.vat := cmd.jobId
-  operation.bits := Mux(isMemory, EvuSaturnMemory.encode(cmd), Mux(native, EvuNative.encode(cmd), vectorBits))
+  operation.bits := Mux1H(encodings)
   operation.vconfig.vl := Mux(native, (p.dlenBits / 32).U, localVl)
   operation.scalarVrfSource := cmd.aux(5) || EvuLowPrecision.scaled(cmd.opcode) || nativeScale
   operation.vconfig.vtype.vill := io.vill

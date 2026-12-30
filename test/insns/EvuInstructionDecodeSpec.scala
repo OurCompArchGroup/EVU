@@ -8,7 +8,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import xiangshan.evu._
 
-class EvuInstructionDecodeHarness extends Module {
+class EvuInstructionDecodeHarness(lowPrecision: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val instruction = Input(UInt(32.W))
     val lmul = Input(UInt(3.W))
@@ -27,7 +27,7 @@ class EvuInstructionDecodeHarness extends Module {
   adapter.io.flush := false.B
   io.decoded.valid := adapter.io.out.valid
   io.decoded.bits := adapter.io.out.bits
-  io.rvv := EvuSaturnEncoding.encode(adapter.io.out.bits)._2
+  io.rvv := (if (lowPrecision) EvuLowPrecision.encode(adapter.io.out.bits) else EvuRvvMath.encode(adapter.io.out.bits))
   io.legalGroup := EvuIsa.supportsRegisterGroups(io.instruction, io.lmul)
 }
 
@@ -110,7 +110,7 @@ class EvuInstructionDecodeSpec extends AnyFlatSpec with ChiselScalatestTester wi
   }
 
   it should "route packed conversions and arithmetic and reject widths, aliases and non-m1 groups" in {
-    test(new EvuInstructionDecodeHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+    test(new EvuInstructionDecodeHarness(lowPrecision = true)).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
       dut.io.valid.poke(false.B)
       dut.io.ready.poke(false.B)
       dut.io.lmul.poke(0.U)

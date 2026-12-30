@@ -177,7 +177,7 @@ class FPConvPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(3)(p) w
   val ctrl_i2f = !rs1(2) && rs1(1)
   val ctrl_f2i = (!rs1(2) && !rs1(1)) || (rs1(2) && rs1(1))
 
-  // EvuSaturnEncoding only emits signed I32 <-> FP32 and FP16 <-> FP32.
+  // EvuRvvMath.encode only emits signed I32 <-> FP32 and FP16 <-> FP32.
   // Assert the boundary before pruning the other Saturn integer converters.
   when(io.pipe(0).valid) {
     val op = io.pipe(0).bits

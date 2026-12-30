@@ -1,6 +1,7 @@
 package xiangshan.evu
 
 import chisel3._
+import chisel3.util.Cat
 import xiangshan.evu.common.VectorConsts
 import xiangshan.evu.insns._
 
@@ -17,6 +18,8 @@ object EvuBlock {
   def packSourceIndex(descriptor: UInt): UInt = descriptor(6, 5) << 4
   def supportsPack(insns: Seq[VectorInstruction]): Boolean = insns.exists(i =>
     i.props.contains(F3(VectorConsts.OPIVV)) && i.props.contains(F6(0x3f.U(6.W))))
+  def encode(c: EvuCommand): UInt = Cat(Mux(c.opcode === Pack, 0x3f.U(6.W), 0x3e.U(6.W)),
+    true.B, c.vs2, Mux(c.opcode === Pack, c.base(4,0), c.vs1), VectorConsts.OPIVV, c.vd, VectorConsts.opcVector)
   def instruction(isPack: Boolean): VectorInstruction = new VectorInstruction {
     val props = Seq(F6((if (isPack) 0x3f else 0x3e).U(6.W)), F3(VectorConsts.OPIVV), SEW(2.U),
       SetsWMask.N, if (isPack) ReadsVS1.Y else ReadsVS1.N)
