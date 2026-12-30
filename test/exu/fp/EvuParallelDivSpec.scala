@@ -17,6 +17,7 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
     val valid = Input(Bool())
     val ready = Input(Bool())
     val unary = Input(Bool())
+    val half = Input(Bool())
     val selector = Input(UInt(5.W))
     val rounding = Input(UInt(3.W))
     val mask = Input(UInt(64.W))
@@ -42,13 +43,17 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
   divider.io.iss.op.funct3 := VectorConsts.OPFVV
   divider.io.iss.op.funct6 := Mux(io.unary, OPFFunct6.funary1.asUInt, OPFFunct6.fdiv.asUInt)
   divider.io.iss.op.rs1 := io.selector
-  divider.io.iss.op.rvs1_eew := 2.U
-  divider.io.iss.op.rvs2_eew := 2.U
-  divider.io.iss.op.rvd_eew := 2.U
-  divider.io.iss.op.vd_eew := 2.U
+  val eew = Mux(io.half, 1.U, 2.U)
+  divider.io.iss.op.rvs1_eew := eew
+  divider.io.iss.op.rvs2_eew := eew
+  divider.io.iss.op.rvd_eew := eew
+  divider.io.iss.op.vd_eew := eew
   divider.io.iss.op.rm := io.rounding
   divider.io.iss.op.rvs1_data := io.denominator
   divider.io.iss.op.rvs2_data := io.numerator
+  // The backend supplies the selected scalar element separately (eidx = 0).
+  divider.io.iss.op.rvs1_elem := io.denominator(31, 0)
+  divider.io.iss.op.rvs2_elem := io.numerator(31, 0)
   divider.io.iss.op.wmask := io.mask
   divider.io.iss.op.vat := io.tag
   divider.io.iss.op.wvd_eg := io.destination
@@ -78,10 +83,11 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
     case (result, (value, index)) => result | (value << (32 * index))
   }
 
-  behavior of "Parallel FP32 division and square root"
+  behavior of "FP division, square root and estimates"
 
-  it should "hand off a prepared row only when the previous write is accepted" in {
+  it should "overlap iteration but retain both write owners under backpressure" in {
     test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.half.poke(false.B)
       dut.io.ready.poke(false.B)
       dut.io.unary.poke(false.B)
       dut.io.selector.poke(0.U)
@@ -117,7 +123,12 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
       dut.io.waiting.expect(false.B)
       dut.io.resultValid.expect(false.B)
       dut.io.ready.poke(false.B)
-      dut.clock.step(20)
+      // The 1/3 row finished while the previous result was stalled. It
+      // should move from the rounders to the free write register next cycle.
+      dut.clock.step()
+      dut.io.resultValid.expect(true.B)
+      dut.io.flagsValid.expect(false.B)
+      dut.clock.step(3)
       dut.io.ready.poke(true.B)
       dut.io.owner.expect(17.U)
       dut.io.writeEg.expect(79.U)
@@ -132,6 +143,67 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
     }
   }
 
+  it should "keep lane zero's inexact result ahead of a younger divide by zero" in {
+    test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.unary.poke(false.B)
+      dut.io.selector.poke(0.U)
+      dut.io.rounding.poke(0.U)
+      def issue(tag: Int, half: Boolean, last: Boolean): Unit = {
+        dut.io.tag.poke(tag.U)
+        dut.io.destination.poke((64 + tag).U)
+        dut.io.more.poke((!last).B)
+        dut.io.half.poke(half.B)
+        dut.io.mask.poke((if (half) 3 else 15).U)
+        dut.io.numerator.poke((if (half) BigInt(0x3c00) else word(1)).U)
+        dut.io.denominator.poke(word(if (last) 0f else 3f).U)
+        dut.io.valid.poke(true.B)
+        dut.clock.step()
+        dut.io.valid.poke(false.B)
+      }
+      for (half <- Seq(false, true)) {
+        dut.io.ready.poke(false.B)
+        issue(2, half = false, last = false)
+        dut.clock.step(2)
+        issue(19, half, last = true)
+        dut.clock.step(24)
+        for (ready <- Seq(false, true)) {
+          dut.io.ready.poke(ready.B)
+          dut.io.waiting.expect(true.B)
+          dut.io.owner.expect(2.U)
+          dut.io.writeEg.expect(66.U)
+          dut.io.tail.expect(false.B)
+          dut.io.resultValid.expect(true.B)
+          dut.io.resultMask.expect("hffffffff".U)
+          dut.io.result.expect("h3eaaaaab".U)
+          dut.io.flags.expect(1.U)
+          dut.io.flagsValid.expect(ready.B)
+          dut.clock.step()
+        }
+        dut.io.ready.poke(false.B)
+        dut.io.waiting.expect(false.B)
+        // FP16 has its own result register. A second FP32 row is held in
+        // the rounders until it can occupy the common row register.
+        if (!half) {
+          dut.io.resultValid.expect(false.B)
+          dut.clock.step()
+        }
+        for (ready <- Seq(false, true)) {
+          dut.io.ready.poke(ready.B)
+          dut.io.owner.expect(19.U)
+          dut.io.writeEg.expect(83.U)
+          dut.io.tail.expect(true.B)
+          dut.io.resultValid.expect(true.B)
+          dut.io.resultMask.expect((if (half) BigInt(65535) else BigInt("ffffffff", 16)).U)
+          dut.io.result.expect((if (half) BigInt("7c00" * 32, 16) else word(Float.PositiveInfinity)).U)
+          dut.io.flags.expect(8.U)
+          dut.io.flagsValid.expect(ready.B)
+          dut.clock.step()
+        }
+        dut.io.busy.expect(false.B)
+      }
+    }
+  }
+
   it should "issue every FP32 operation by row and FP16 by element" in {
     for (op <- FPDivSqrtFactory.insns) {
       op.lookup(Elementwise).value shouldBe (if (op.lookup(SEW).value == 2) BigInt(0) else BigInt(1))
@@ -140,6 +212,7 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
 
   it should "retain a masked reciprocal row and only report exceptions on active lanes" in {
     test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.half.poke(false.B)
       dut.io.unary.poke(true.B)
       dut.io.selector.poke(5.U)
       dut.io.rounding.poke(0.U)
@@ -167,6 +240,7 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
 
   it should "join early special results with normal lanes and hold the full result under backpressure" in {
     test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.half.poke(false.B)
       val numerator = Seq(word(4), word(0), word(1), word(-1), word(Float.PositiveInfinity), word(1),
         word(1), BigInt(1), word(Float.MaxValue), BigInt("7f800001", 16), word(-0.0f), word(-4),
         word(9), word(16), word(25), word(36))
@@ -221,6 +295,7 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
 
   it should "respect rounding, sparse masks and reset during an outstanding operation" in {
     test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.half.poke(false.B)
       dut.io.valid.poke(false.B)
       dut.io.ready.poke(false.B)
       dut.io.unary.poke(false.B)

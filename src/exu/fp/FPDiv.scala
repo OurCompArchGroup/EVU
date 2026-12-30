@@ -320,7 +320,7 @@ class FPDivSqrt(implicit p: Parameters)
   // the current one. Both destinations must stay visible to the scoreboard.
   val waitingHazard = IO(Output(Valid(new PipeHazard)))
   val running = RegInit(false.B)
-  val launch = WireInit(false.B)
+  val claim = WireInit(false.B)
   val resultMask = WireDefault(UInt(dLenB.W), op.wmask)
   val resultTail = WireInit(op.tail)
   io.busy := valid || running
@@ -350,18 +350,20 @@ class FPDivSqrt(implicit p: Parameters)
   val wideFlags = WireInit(0.U(5.W))
   locally {
     val laneCount = dLen / 32
-    val finished = RegInit(VecInit.fill(laneCount)(false.B))
-    val results = Reg(Vec(laneCount, UInt(32.W)))
-    val exceptions = Reg(Vec(laneCount, UInt(5.W)))
-    val prepared = valid && wideOperation && !iss_fire_pipe
-    // A waiting row has its own recoded operands. Transfer ownership on
-    // the old row's write handshake; backpressure keeps the old row intact.
-    launch := prepared && op.wmask.orR && (!running || io.write.fire)
-    val owner = RegEnable(op.vat, launch)
-    val destination = RegEnable(op.wvd_eg, launch)
-    val mask = RegEnable(op.wmask, launch)
-    val tail = RegEnable(op.tail, launch)
-    when(launch || io.write.fire) { running := launch }
+    val lanesReady = Wire(Vec(laneCount, Bool()))
+    val available = lanesReady.asUInt.andR
+    val prepared = valid && wideOperation && !iss_fire_pipe && op.wmask.orR
+    // Iterators can take another row while the previous raw results enter
+    // rounding. Keep its tag in the issue slot until the write owner retires.
+    val started = RegInit(false.B)
+    val launch = prepared && !started && available
+    claim := (launch || started) && (!running || io.write.fire)
+    when(launch || claim) { started := !claim }
+    val owner = RegEnable(op.vat, claim)
+    val destination = RegEnable(op.wvd_eg, claim)
+    val mask = RegEnable(op.wmask, claim)
+    val tail = RegEnable(op.tail, claim)
+    when(claim || io.write.fire) { running := claim }
     when(running) {
       io.hazard.bits.vat := owner
       io.hazard.bits.eg := destination
@@ -373,7 +375,7 @@ class FPDivSqrt(implicit p: Parameters)
     waitingHazard.bits.eg := op.wvd_eg
     val active = VecInit((0 until laneCount).map(lane => mask(4 * lane)))
     val preparedSqrt = RegEnable(!div_op, iss_fire_pipe && wideOperation)
-    for (lane <- 0 until laneCount) {
+    val rounded = Seq.tabulate(laneCount) { lane =>
       val divider = Module(new hardfloat.DivSqrtRecFNToRaw_small(FType.S.exp, FType.S.sig,
         hardfloat.consts.divSqrtOpt_twoBitsPerCycle))
       val source1 = recodeSingle(op.rvs1_data(32 * lane + 31, 32 * lane))
@@ -384,21 +386,31 @@ class FPDivSqrt(implicit p: Parameters)
       divider.io.a := RegEnable(Mux(ctrl.bool(FPReverseDiv) && div_op, source1, source2), start)
       divider.io.b := RegEnable(Mux(ctrl.bool(FPReverseDiv) || !div_op, source2, source1), start)
       divider.io.roundingMode := op.frm
-      when(divider.io.inValid) { assert(divider.io.inReady) }
+      lanesReady(lane) := divider.io.inReady
       val round = Module(new DivRoundIEEE(FType.S))
       round.io.fire := divider.io.rawOutValid_div || divider.io.rawOutValid_sqrt
       round.io.raw := divider.io.rawOut
       round.io.rm := divider.io.roundingModeOut
       round.io.invalid := divider.io.invalidExc
       round.io.divideByZero := divider.io.infiniteExc
-      when(RegNext(round.io.fire, false.B)) {
-        results(lane) := round.io.data
-        exceptions(lane) := round.io.flags
-        finished(lane) := true.B
-      }
-      when(launch) { finished(lane) := false.B }
+      (round.io.data, round.io.flags)
     }
-    wideReady := running && (finished.asUInt | ~active.asUInt).andR
+    // Each rounder retains its own input, even when special lanes finish
+    // early. The complete row stays there until the output register is free.
+    val iterating = RegInit(false.B)
+    when(available) { iterating := launch }
+    val complete = RegNext(iterating && available, false.B)
+    val held = RegInit(false.B)
+    val full = RegInit(false.B)
+    val capture = (complete || held) && !full
+    held := (complete || held) && full
+    when(capture || io.write.fire) { full := capture }
+    assert(!(held && complete))
+    assert(!started || (valid && running))
+    assert(!full || running)
+    val results = RegEnable(VecInit(rounded.map(_._1)), capture)
+    val exceptions = RegEnable(VecInit(rounded.map(_._2)), capture)
+    wideReady := full
     wideData := VecInit(results.zip(active).map { case (result, enabled) =>
       Mux(running && enabled, result, 0.U)
     }).asUInt
@@ -473,7 +485,7 @@ class FPDivSqrt(implicit p: Parameters)
   io.write.bits.mask := FillInterleaved(8, resultMask)
   io.write.bits.data := Mux(wideReturn, wideData, out)
   io.stall := valid
-  last := launch || (!running && io.write.fire)
+  last := claim || (!running && io.write.fire)
 
   // Even an empty mask completes. A running division owns the return port
   // and its flags, regardless of the operation waiting in the issue slot.
