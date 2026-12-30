@@ -172,11 +172,12 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-R8 Y (`a84ace1`, 2026-12-30): local DC at the same 400 ps constraints as Q
+R8 Z (`aef2830`, 2026-12-30): local DC at the same 400 ps constraints as Q
 below. Frontend +0.008 ps, memory walk +0.017 ps, EXP2 sequencer +0.125 ps.
-The 512-bit EXP2 EXU has **−23.384 ps** setup slack (TNS −40.69 ns, 2,701
-violating endpoints), from format selection into the first coefficient lookup.
-Whole `EvuRvvTop` with 32 CM2 banks is pending.
+Capturing the formatted operand at the input edge moved 512-bit EXP2 EXU
+setup slack from −23.384 ps (Y, 2,701 violations) to 0.000 ps (Z, none).
+EXU area is 25,488 µm², +3.89% over the FP16/FP32 baseline. The pending
+32-CM2 whole run is Y (`a84ace1`); Z has local evidence only.
 
 R6 Q (`EvuRvvTop`, RTL `c6d2262`, 2026-12-30): DC H300 ULVT, TT 0.85 V /
 85 °C, zero wire load, 32 CM2 banks, 100 ps setup uncertainty, 50 ps I/O.
