@@ -16,7 +16,8 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
   val io = IO(new Bundle {
     val valid = Input(Bool())
     val ready = Input(Bool())
-    val sqrt = Input(Bool())
+    val unary = Input(Bool())
+    val selector = Input(UInt(5.W))
     val rounding = Input(UInt(3.W))
     val mask = Input(UInt(64.W))
     val numerator = Input(UInt(512.W))
@@ -32,7 +33,8 @@ class EvuParallelDivHarness(implicit parameters: Parameters) extends Module {
   divider.io.iss.valid := io.valid
   divider.io.iss.op := 0.U.asTypeOf(divider.io.iss.op)
   divider.io.iss.op.funct3 := VectorConsts.OPFVV
-  divider.io.iss.op.funct6 := Mux(io.sqrt, OPFFunct6.funary1.asUInt, OPFFunct6.fdiv.asUInt)
+  divider.io.iss.op.funct6 := Mux(io.unary, OPFFunct6.funary1.asUInt, OPFFunct6.fdiv.asUInt)
+  divider.io.iss.op.rs1 := io.selector
   divider.io.iss.op.rvs1_eew := 2.U
   divider.io.iss.op.rvs2_eew := 2.U
   divider.io.iss.op.rvd_eew := 2.U
@@ -65,11 +67,37 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
 
   behavior of "Parallel FP32 division and square root"
 
-  it should "retain scalar estimates and FP16 while issuing FP32 arithmetic by element group" in {
-    val wide = FPDivSqrtFactory.insns
-    wide.count(_.lookup(Elementwise).value == 0) shouldBe 4
-    wide.filter(_.lookup(Elementwise).value == 0).foreach(_.lookup(SEW).value shouldBe BigInt(2))
-    wide.filter(_.lookup(SEW).value == 1).foreach(_.lookup(Elementwise).value shouldBe BigInt(1))
+  it should "issue every FP32 operation by row and FP16 by element" in {
+    for (op <- FPDivSqrtFactory.insns) {
+      op.lookup(Elementwise).value shouldBe (if (op.lookup(SEW).value == 2) BigInt(0) else BigInt(1))
+    }
+  }
+
+  it should "retain a masked reciprocal row and only report exceptions on active lanes" in {
+    test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
+      dut.io.unary.poke(true.B)
+      dut.io.selector.poke(5.U)
+      dut.io.rounding.poke(0.U)
+      dut.io.numerator.poke(pack(Seq(word(Float.PositiveInfinity)) ++
+        Seq.fill(14)(BigInt("7f800001", 16)) :+ word(-0.0f)).U)
+      dut.io.denominator.poke(0.U)
+      dut.io.mask.poke(BigInt("f00000000000000f", 16).U)
+      dut.io.ready.poke(false.B)
+      dut.io.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.valid.poke(false.B)
+      dut.clock.step(3)
+      dut.io.resultValid.expect(true.B)
+      val mask = (BigInt("ffffffff", 16) << 480) | BigInt("ffffffff", 16)
+      dut.io.resultMask.expect(mask.U)
+      (dut.io.result.peek().litValue & mask) shouldBe (word(Float.NegativeInfinity) << 480)
+      dut.io.flagsValid.expect(false.B)
+      dut.io.ready.poke(true.B)
+      dut.io.flagsValid.expect(true.B)
+      dut.io.flags.expect(8.U)
+      dut.clock.step()
+      dut.io.busy.expect(false.B)
+    }
   }
 
   it should "join early special results with normal lanes and hold the full result under backpressure" in {
@@ -85,7 +113,8 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
         word(3), word(4), word(5), word(6))
       dut.io.valid.poke(false.B)
       dut.io.ready.poke(false.B)
-      dut.io.sqrt.poke(false.B)
+      dut.io.unary.poke(false.B)
+      dut.io.selector.poke(0.U)
       dut.io.rounding.poke(0.U)
       dut.io.numerator.poke(pack(numerator).U)
       dut.io.denominator.poke(pack(denominator).U)
@@ -129,7 +158,8 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
     test(new EvuParallelDivHarness).withAnnotations(Seq(TreadleBackendAnnotation)) { dut =>
       dut.io.valid.poke(false.B)
       dut.io.ready.poke(false.B)
-      dut.io.sqrt.poke(false.B)
+      dut.io.unary.poke(false.B)
+      dut.io.selector.poke(0.U)
       dut.io.mask.poke(BigInt("f00000000000000f", 16).U)
       dut.io.numerator.poke(pack(Seq.fill(16)(word(1))).U)
       dut.io.denominator.poke(pack(Seq.fill(16)(word(3))).U)
@@ -158,7 +188,7 @@ class EvuParallelDivSpec extends AnyFlatSpec with ChiselScalatestTester with Mat
       dut.clock.step(2)
       dut.io.busy.expect(false.B)
       dut.io.resultValid.expect(false.B)
-      dut.io.sqrt.poke(true.B)
+      dut.io.unary.poke(true.B)
       dut.io.rounding.poke(0.U)
       dut.io.numerator.poke(pack((1 to 16).map(index => word((index * index).toFloat))).U)
       dut.io.valid.poke(true.B)

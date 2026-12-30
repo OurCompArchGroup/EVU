@@ -224,10 +224,9 @@ class VFRSQRT7(implicit p: Parameters) extends FPUModule()(p) {
 }
 
 case object FPDivSqrtFactory extends FunctionalUnitFactory {
-  private val arithmetic = Seq(FDIV.VV, FDIV.VF, FRDIV.VF, FSQRT_V)
-  def insns = arithmetic.flatMap(_.restrictSEW(2)).map(_.iterative) ++
-    arithmetic.flatMap(_.restrictSEW(1)).map(_.elementWise.iterative) ++
-    Seq(FRSQRT7_V, FREC7_V, FCLASS_V).flatMap(_.restrictSEW(1, 2)).map(_.elementWise.iterative)
+  private val operations = Seq(FDIV.VV, FDIV.VF, FRDIV.VF, FSQRT_V, FRSQRT7_V, FREC7_V, FCLASS_V)
+  def insns = operations.flatMap(_.restrictSEW(2)).map(_.iterative) ++
+    operations.flatMap(_.restrictSEW(1)).map(_.elementWise.iterative)
 
   def generate(implicit p: Parameters) = new FPDivSqrt
 }
@@ -432,44 +431,46 @@ class FPDivSqrt(implicit p: Parameters)
   }
   val (divSqrt_out_valid, scalarData, scalarFlags) = scalarResults.unzip3
 
-  // vfclass instruction
-  val gen_vfclass = Mux1H(Seq(FType.H, FType.S).zipWithIndex.map { case (fType, i) =>
-    (op.rvs2_eew === (i+1).U) -> Fill(64 / fType.ieeeWidth,
-      0.U((fType.ieeeWidth-10).W) ## fType.classify(fType.recode(rvs2_bits(fType.ieeeWidth-1,0)))
-    )
-  })
-
   val vfclass_inst = op.opff6.isOneOf(OPFFunct6.funary1) && op.rs1 === 16.U
   val vfrsqrt7_inst = op.opff6.isOneOf(OPFFunct6.funary1) && op.rs1 === 4.U
   val vfrec7_inst = op.opff6.isOneOf(OPFFunct6.funary1) && op.rs1 === 5.U
-
-  // Reciprocal Sqrt Approximation
-  val recSqrt7 = Module(new VFRSQRT7)
-  recSqrt7.io.rvs2_input := rvs2_bits
-  recSqrt7.io.eew := op.rvs2_eew
-
-  // Reciprocal Approximation
-  val rec7 = Module(new VFREC7)
-  rec7.io.rvs2_input := rvs2_bits
-  rec7.io.eew := op.rvs2_eew
-  rec7.io.frm := op.frm
-
-  // Share the scalar return register. Estimates no longer drive the full
-  // write bus directly; a waiting scalar result survives a wide writeback.
+  // One FP32 row per issue. Only lane zero needs the half-precision path:
+  // half operations still select one element and broadcast its result.
+  val half = op.rvs2_eew === 1.U
+  val estimates = Seq.tabulate(dLen / 32) { i =>
+    val word = op.rvs2_data(32*i+31, 32*i)
+    val bits = if (i == 0) Mux(half, rvs2_bits, word) else word
+    val eew = if (i == 0) op.rvs2_eew else 2.U
+    val rec = Module(new VFREC7)
+    val rsqrt = Module(new VFRSQRT7)
+    rec.io.rvs2_input := bits
+    rsqrt.io.rvs2_input := bits
+    rec.io.eew := eew
+    rsqrt.io.eew := eew
+    rec.io.frm := op.frm
+    val singleClass = FType.S.classify(FType.S.recode(bits))
+    val cls = if (i == 0) Mux(half, FType.H.classify(FType.H.recode(bits(15,0))), singleClass) else singleClass
+    val result = Mux1H(Seq(vfclass_inst -> cls, vfrec7_inst -> rec.io.out(31,0), vfrsqrt7_inst -> rsqrt.io.out(31,0)))
+    val active = if (i == 0) Mux(half, op.wmask.orR, op.wmask(0)) else !half && op.wmask(4*i)
+    val exc = Mux1H(Seq(vfrec7_inst -> rec.io.exc, vfrsqrt7_inst -> rsqrt.io.exc))
+    result -> Mux(active, exc, 0.U)
+  }
+  // A completed estimate or half result waits here if an older FP32 divide
+  // owns the write port. Only the mask of the producing op gates its flags.
   val estimate = iss_fire_pipe && (vfclass_inst || vfrsqrt7_inst || vfrec7_inst)
-  val captureScalar = estimate || divSqrt_out_valid.orR
-  val selects = Seq(vfclass_inst, vfrsqrt7_inst, vfrec7_inst) ++ divSqrt_out_valid
-  val out = RegEnable(Mux1H(selects, Seq(gen_vfclass, recSqrt7.io.out, rec7.io.out) ++ scalarData), captureScalar)
-  val flags = RegEnable(Mux1H(selects, Seq(0.U(5.W), recSqrt7.io.exc, rec7.io.exc) ++ scalarFlags), captureScalar)
-  val scalarReady = RegInit(false.B)
-  when(captureScalar) { scalarReady := true.B }
-  when(io.write.fire && !running) { scalarReady := false.B }
+  val capture = estimate || divSqrt_out_valid.orR
+  val halfData = Mux(estimate, estimates.head._1(15,0), Mux1H(divSqrt_out_valid, scalarData)(15,0))
+  val out = RegEnable(Mux(half, Fill(dLen/16, halfData), VecInit(estimates.map(_._1)).asUInt), capture)
+  val flags = RegEnable(Mux(estimate, estimates.map(_._2).reduce(_ | _), Mux1H(divSqrt_out_valid, scalarFlags)), capture)
+  val resultReady = RegInit(false.B)
+  when(capture) { resultReady := true.B }
+  when(io.write.fire && !running) { resultReady := false.B }
 
   val wideReturn = running || wideOperation
-  io.write.valid := Mux(running, wideReady, valid && Mux(wideOperation, !op.wmask.orR, scalarReady))
+  io.write.valid := Mux(running, wideReady, valid && Mux(wideOperation, !op.wmask.orR, resultReady))
   io.write.bits.eg := io.hazard.bits.eg
   io.write.bits.mask := FillInterleaved(8, resultMask)
-  io.write.bits.data := Mux(wideReturn, wideData, Fill(dLenB >> 3, out))
+  io.write.bits.data := Mux(wideReturn, wideData, out)
   io.stall := valid
   last := launch || (!running && io.write.fire)
 
