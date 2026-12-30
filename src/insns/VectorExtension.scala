@@ -99,9 +99,11 @@ object VectorExtension {
     val fields = Mux(blockOp, Cat(slot, b, 7.U(3.W)), Mux1H(tags.toSeq))
     out.bits := Cat(fields(13,8), !masked, in.rs2, fields(7,0), in.rd, VectorConsts.opcVector)
     out.scalarVrfSource := scaled || broadcast
-    out.vconfig.vl := Mux(scale, 16.U, vl)
-    out.rs1_data := Mux(line, Cat(index(2,0), index, index(1,0), arg),
-      Cat(Mux(scale, 1.U, vl(7,0)), mode, 7.U(3.W), b))
+    // SCALE reads one FP32 value. Only the issue length changes; the core
+    // keeps the caller's VL. Conversion length and S1 already travel in
+    // vconfig and bits, so only the mode byte belongs on the scalar bus.
+    out.vconfig.vl := Mux(scale, 1.U, vl)
+    out.rs1_data := Mux(line, Cat(index(2,0), index, index(1,0), arg), mode << 8)
     out.rm := 0.U // fixed RNE, including EXP2
     val lengthOK = MuxCase(true.B, Seq(
       amax -> (vl === 64.U), line -> (vl === 16.U),
