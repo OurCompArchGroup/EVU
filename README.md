@@ -1,6 +1,6 @@
 # EVU
 
-## Small-core RVV port (R11, experimental)
+## Small-core RVV port (R12, experimental)
 
 [EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
 VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
@@ -16,8 +16,10 @@ external ABI 2 topology instead.
 Submit only irrevocable instructions. Read `operands` to supply scalar operands,
 including raw FLEN=32 bits. Retire responses in order and accrue `flags` on the
 core. A younger command may write the VRF before an older one completes.
-One successful `vset*` may overlap outstanding work. Younger operations take
-the new configuration; `state` reports the retired configuration. The core
+Up to four accepted `vset*` responses can wait behind older operations. Decode
+uses the newest accepted configuration; `state` reports the retired one. A
+full queue can accept another `vset*` the cycle after a response frees space.
+Each response keeps its own PC, destination and VL. The core
 must respect scalar dependencies on the returned VL. CSR accesses, faults,
 scalar reads and memory walks still serialize with pending commands.
 Assert `drain` before interrupts, debug, state saves or an external observer

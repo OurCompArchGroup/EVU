@@ -2,12 +2,20 @@ package xiangshan.evu.frontend
 
 import chisel3._
 import chisel3.util._
-import freechips.rocketchip.tile.CoreModule
+import freechips.rocketchip.rocket.VConfig
+import freechips.rocketchip.tile.{CoreBundle, CoreModule}
 import org.chipsalliance.cde.config.Parameters
 import xiangshan.evu.VectorExtension
 import xiangshan.evu.adapter.EvuVectorSubsystem
 import xiangshan.evu.common._
 import xiangshan.evu.mem.VectorMemIO
+
+private[frontend] class RvvConfigCommit(implicit p: Parameters) extends CoreBundle with HasVectorParams {
+  val before = UInt(vParams.vatSz.W)
+  val pc = UInt(xLen.W)
+  val rd = UInt(5.W)
+  val config = new VConfig
+}
 
 /** Native small-core port. Only irrevocable vector operations may enter.
   * Backend tags survive until ordered retirement. A legal vset may overlap
@@ -51,12 +59,22 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   scalar.io.start.bits := front.io.issue
   val next = Reg(new RvvState)
   val response = Reg(new RvvResponse)
-  // One vset uses the existing local result slot. Its position is the gap
-  // before the next VAT allocation, not another backend operation. Younger
-  // commands see the new configuration, while io.state follows retirement.
-  val configPending = RegInit(false.B)
-  val configAt = Reg(chiselTypeOf(head))
-  val configHead = configPending && configAt === head
+  // A vset is ordered in the gap before the next backend tag. Several vsets
+  // may occupy the same gap; each has its own return value. Keep the youngest
+  // configuration in `next` so decode never reads through the retirement FIFO.
+  private val configs = Module(new Queue(new RvvConfigCommit, 4))
+  private val oldest = configs.io.deq.bits
+  val configPending = configs.io.deq.valid
+  val configHead = configPending && oldest.before === head
+  configs.io.deq.ready := configHead && io.response.ready
+  val accepting = !io.drain && !local
+  configs.io.enq.valid := io.request.valid && accepting && front.io.configure
+  configs.io.enq.bits.before := tail
+  configs.io.enq.bits.pc := io.request.bits.pc
+  configs.io.enq.bits.rd := front.io.result.rd
+  configs.io.enq.bits.config := front.io.next.config
+  // An unsupported type is represented by vill, never by reserved bits.
+  configs.io.enq.bits.config.vtype.reserved := 0.U
   when(configPending) {
     front.io.state.config := next.config
     front.io.state.start := 0.U
@@ -68,8 +86,8 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   }
   // Only a successful vset is independent of all pending flags and data.
   val canRun = !full && (!pending || !state.start.orR)
-  val canBuffer = !configPending && (!pending || front.io.configure)
-  val allowed = !io.drain && !local && Mux(run, canRun, canBuffer)
+  val canBuffer = Mux(front.io.configure, configs.io.enq.ready, !pending && !configPending)
+  val allowed = accepting && Mux(run, canRun, canBuffer)
   io.request.ready := allowed && (!run || engine.io.issue.ready)
   walk.io.start.valid := io.request.fire && front.io.walk
   walk.io.start.bits := front.io.issue
@@ -91,9 +109,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   }
   when(io.request.fire && !run) {
     local := !front.io.configure
-    configPending := front.io.configure
-    configAt := tail
-    response := front.io.result
+    when(!front.io.configure) { response := front.io.result }
     next := front.io.next
   }
   val read = engine.io.retiredRead
@@ -124,20 +140,26 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   engine.io.completionVat.bits := head
   io.response.valid := !walk.io.busy && Mux(local, !scalar.io.busy, configHead || ready)
   io.response.bits := response
-  when(!local && !configHead) {
+  when(!local) {
     io.response.bits := 0.U.asTypeOf(new RvvResponse)
-    io.response.bits.pc := pcs(head)
-    io.response.bits.flags := engine.io.completionFflags
-    io.response.bits.sat := engine.io.completionVxsat
+    io.response.bits.pc := Mux(configHead, oldest.pc, pcs(head))
+    when(configHead) {
+      io.response.bits.rd := oldest.rd
+      io.response.bits.data := oldest.config.vl
+    }.otherwise {
+      io.response.bits.flags := engine.io.completionFflags
+      io.response.bits.sat := engine.io.completionVxsat
+    }
   }
   when(io.response.fire) {
     when(local) { state := next; local := false.B }
     .elsewhen(configHead) {
       // Older saturations can arrive after admission. Do not restore the
       // vxsat snapshot taken when vset was accepted.
-      state.config := next.config
+      state.config := oldest.config
+      // Keep reserved bits out of the FIFO memory and the architectural state.
+      state.config.vtype.reserved := 0.U
       state.start := 0.U
-      configPending := false.B
     }
     .otherwise {
       state.start := 0.U
@@ -150,8 +172,9 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
     when(!io.busy) { assert(!io.response.valid && !scalar.io.busy && !walk.io.busy) }
   }
   when(retire) { head := head + 1.U }
-  when(configPending) { assert(!local && !walk.io.busy && !scalar.io.busy && !response.trap) }
+  when(configPending) { assert(!local && !walk.io.busy && !scalar.io.busy) }
   when(configHead) { assert(!retire && !engine.io.completionVat.valid) }
+  assert(configs.io.enq.fire === (io.request.fire && front.io.configure))
   when(front.io.configure) { assert(!run && !front.io.result.trap && !front.io.walk && !front.io.extract) }
   assert(!(pending && local && !walk.io.busy))
 }
