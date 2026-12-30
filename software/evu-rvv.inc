@@ -59,6 +59,9 @@
 .macro evu.exp2 d:req, a:req, masked=0
   _evu_lane 3, \d, \a, 0, \masked
 .endm
+.macro evu.exp2.bf16 d:req, a:req, masked=0
+  _evu_lane 3, \d, \a, 1, \masked
+.endm
 .macro evu.raw format:req, d:req, a:req, decode=0
   _evu_check \format, 8
   _evu_check \decode, 2

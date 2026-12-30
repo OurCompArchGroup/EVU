@@ -28,7 +28,7 @@ object VectorExtension {
     val g = op.funct6
     EvuNative.usesDescriptor(f) || EvuBlock.amax(f, g) || EvuBlock.pack(f, g) ||
       EvuLowPrecision.backend(f, g, op.rs1) ||
-      (f === VectorConsts.OPFVV && g === 19.U && op.rs1 === FEXP2_V.selector.U)
+      (f === VectorConsts.OPFVV && g === 19.U && FEXP2_V.matches(op.rs1))
   }
 
   // A format either has a dedicated lowp tag or uses a block mode. Bind the
@@ -58,7 +58,8 @@ object VectorExtension {
     val vl = in.vconfig.vl
     val t = in.vconfig.vtype
     val lane = in.funct6 === arithmetic.U
-    val exp = lane && sub === 3.U && arg === 0.U
+    val exp = lane && sub === 3.U
+    val bfExp = exp && arg === 1.U && in.sew === 1.U
     val bf16 = lane && sub < 2.U
     val masked = lane && !in.vm
     val amax = group === unary.U && sub === 4.U && arg < 4.U
@@ -94,7 +95,8 @@ object VectorExtension {
       modes += (group === dot.U && sub === i.U) -> fmt.dotMode.U(8.W)
       fmt.scaleMode.foreach(m => modes += (scale && arg === i.U) -> m.U(8.W))
     }
-    tag(exp, 19, 1, FEXP2_V.selector.U)
+    tag(exp && arg === 0.U, 19, 1, FEXP2_V.selector.U)
+    tag(bfExp, 19, 1, FEXP2_V.bf16Selector.U)
     tag(amax, 62, 0, arg)
     tag(line, 63, 0, arg)
     val mode = Mux1H(modes.toSeq)
@@ -117,14 +119,13 @@ object VectorExtension {
     val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
     // Same-width lanes can read their own destination. A broadcast captures
     // one word, even when that word is inside a multi-register destination.
-    // Match the standard predicate rule. EXP2 uses zero as a selector,
-    // not as the name of a register containing data.
+    // EXP2's S1 is a format selector, never a vector source.
     val maskOK = !masked || (in.rd.orR && in.rs2.orR && (exp || arg.orR))
     val overlapOK = maskOK && (exp || bf16 || line || broadcast || noOverlap)
     val valid = tags.map(_._1).reduce(_ || _) || blockOp
     val align = VecInit(0.U(3.W), 1.U, 3.U, 7.U)(in.emul)
     val aligned = !((in.rd | in.rs2 | Mux(bf16, arg, 0.U)) & align).orR
-    val halfLanes = in.sew === 1.U && (bf16 || (exp && half))
+    val halfLanes = in.sew === 1.U && (bf16 || (exp && half) || bfExp)
     val nativeLanes = halfLanes || (in.sew === 2.U && (exp || broadcast))
     // Retain e32,m1 for packed operands, including BF16 following an FP32
     // conversion. Only natural equal-width streams accept a nonzero start.

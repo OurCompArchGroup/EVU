@@ -182,10 +182,14 @@ object FWREDUSUM extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwredu
 object FDIV      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fdiv)     , FPAdd.N, FPMul.N) }
 object FRDIV     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.frdiv)    , FPReverseDiv.Y, FPAdd.N, FPMul.N) }
 object FSQRT_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 0.U(5.W)), FPAdd.N, FPMul.N) }
-// Private Saturn encoding; software continues to use the xv.exp2 envelope.
+// Internal unary selectors. Only the extension decoder can generate BF16.
 object FEXP2_V extends VectorInstruction {
   val selector = 8
-  val props = Seq(F6(OPFFunct6.funary1), F3(VectorConsts.OPFVV), RS1(selector.U(5.W)))
+  val bf16Selector = 9
+  def matches(rs1: UInt): Bool = rs1 === selector.U || rs1 === bf16Selector.U
+  private def fields(s: Int) = Seq(F6(OPFFunct6.funary1), F3(VectorConsts.OPFVV), RS1(s.U(5.W)))
+  val props = fields(selector)
+  val bf16 = new VectorInstruction { val props = fields(bf16Selector) :+ SEW(1.U) }
 }
 object FRSQRT7_V extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 4.U(5.W))) }
 object FREC7_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 5.U(5.W))) }

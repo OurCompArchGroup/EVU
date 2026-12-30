@@ -263,6 +263,11 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   private val keepSource2 = if (packedCvtReads) {
     keepPackedSources || (lowPrecision && vs2_eew === 0.U && !tail && !io.dis.fire &&
       (sourceIndex >> dLenOffBits) === (nextSourceIndex >> dLenOffBits))
+  } else if (supportsExp2) {
+    // BF16 EXP2 uses the FP32 lanes twice. Retain the original source
+    // across both writes, including an in-place, partially masked row.
+    !tail && !io.dis.fire && vs2_eew === 1.U && incr_eew === 2.U &&
+      (eidx >> (dLenOffBits - 1)) === (next_eidx >> (dLenOffBits - 1))
   } else keepPackedSources
   val atTail = valid && tail && !inst.reduction
 
@@ -345,8 +350,10 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
       dis_vd_eew)
     // The maximum of four 2-bit EEWs needs no serial compare/mux chain.
     val wide = dis_widths.map(_(1)).reduce(_ || _)
-    val dis_incr_eew = Cat(wide, Mux(wide, dis_widths.map(_.andR).reduce(_ || _),
+    val maxWidth = Cat(wide, Mux(wide, dis_widths.map(_.andR).reduce(_ || _),
       dis_widths.map(_(0)).reduce(_ || _)))
+    // Issue width only: register layout and byte enables remain at SEW.
+    val dis_incr_eew = if (supportsExp2) Mux(dis_inst.rs1 === FEXP2_V.bf16Selector.U, 2.U, maxWidth) else maxWidth
 
     // The native frontend permits restart for equal-width element streams.
     // Dedicated contexts keep the constant zero start and simple increment.
@@ -420,7 +427,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
       def firstAfter(start: UInt): UInt = VecInit.tabulate(4) { eew =>
         val shift = dLenOffBits - eew
         min(dis_vl, ((start >> shift) +& 1.U) << shift)
-      }(dis_sew(1, 0))
+      }(if (supportsExp2) dis_incr_eew else dis_sew(1, 0))
       if (canRestart) { when(dis_inst.vstart.orR) { next_eidx := firstAfter(dis_inst.vstart) } }
       if (usesPerm) { when(dis_aligned_slide && dis_slide_up) { next_eidx := firstAfter(dis_uscalar(eidx.getWidth-1,0)) } }
     }
