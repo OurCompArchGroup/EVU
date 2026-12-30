@@ -36,7 +36,12 @@ segment transfers or direct CUTE TR/ACC access are provided by this port.
 [Standard FP conversions](src/exu/fp/FPConv.scala) share one I32/U32 ↔ FP32
 datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
 override rounding on that operation only. The core supplies a legal `frm`.
-BF16 widening and narrowing work independently of `half`.
+BF16 widening and narrowing work independently of `half`. So do
+`vfwcvt.f.x[u].v` at e16: sign or zero extension feeds the I32 converter.
+Use `vsext.vf4` / `vzext.vf4` at e32 to widen bytes directly. The widening
+adds and subtracts `vwadd[u]` / `vwsub[u]` also accept `.wv` and `.wx` at
+e8 and e16. Here VS2 already has the result width. These forms require
+`vstart=0` and aligned groups; the largest destination is m8.
 
 `vfwmaccbf16.vv` and `.vf` use the [FP32 FMA](src/exu/fp/FPFMAPipe.scala)
 for a single rounding of BF16 × BF16 + FP32. Use e16, mf2 through m4,
@@ -220,6 +225,13 @@ choosing an engine.
 **Update this section in every PR.** Record the measured revision, configuration,
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
+
+R12 O (`5749a26`, 2026-12-30): same local DC conditions as R11 C below.
+The four-entry configuration queue and frontend cut has +0.036 ps setup.
+FP conversion: +0.002 ps. DIV/SQRT including the write grant: +0.000 ps
+(rounded); the path through the grant now has +34.611 ps. Each RVV load
+and store issue queue shrank from eight to four entries, 813 → 424 µm²,
++74.304 ps setup in isolation. The 32-CM2 whole run is queued after R11 C.
 
 R11 C (`2dc0e55`, 2026-12-30): small-core port without block dot. Local DC,
 H300 ULVT TT 0.85 V / 85 °C, zero wire load, 400 ps, 100 ps setup uncertainty,
