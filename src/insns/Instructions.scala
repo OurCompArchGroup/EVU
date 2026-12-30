@@ -170,6 +170,7 @@ object FWSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsub)
 object FWADDW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwaddw)   , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
 object FWSUBW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsubw)   , FPAdd.Y, FPMul.N, FPFMACmd(1.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
 object FWMUL     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmul)    , FPAdd.N, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y) }
+object FWMACCBF16 extends OPFInstruction   { val props = Seq(F6(OPFFunct6.fwmaccbf16), FPAdd.Y, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y, ReadsVD.Y, SEW(1.U)) }
 object FWMACC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmacc)   , FPAdd.Y, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
 object FWNMACC   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwnmacc)  , FPAdd.Y, FPMul.Y, FPFMACmd(3.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
 object FWMSAC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmsac)   , FPAdd.Y, FPMul.Y, FPFMACmd(1.U(2.W)), Wide2VD.Y, ReadsVD.Y) }

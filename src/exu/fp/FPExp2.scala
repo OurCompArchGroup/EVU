@@ -25,9 +25,7 @@ class VFExp2FU(implicit p: Parameters) extends PipelinedFunctionalUnit(VFExp2Fac
   val issue = io.iss.op
   val bf16 = issue.rs1 === FEXP2_V.bf16Selector.U
   val source = issue.rvs2_data
-  val halfRow = source.asTypeOf(Vec(2, UInt((dLen / 2).W)))(issue.eidx(log2Ceil(lanes)))
-  val expanded = VecInit(halfRow.asTypeOf(Vec(lanes, UInt(16.W))).map(x => Cat(x, 0.U(16.W))))
-  val operand = RegNext(Mux(bf16, expanded.asUInt, source))
+  val operand = RegNext(Mux(bf16, BF16Row.expand(source, issue.eidx), source))
   val format = RegNext(Mux(bf16, 2.U, issue.rvs2_eew))
   val input = io.pipe(0)
   val units = Seq.fill(dLen / 64)(Module(new VfExp2_EVU(64)))

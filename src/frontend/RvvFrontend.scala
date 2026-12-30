@@ -107,7 +107,8 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
   val d = u.rd
   val x1 = Mux(a.orR, r.x1, 0.U)
   val x2 = Mux(u.rs2.orR, r.x2, 0.U)
-  val scalarFp = Mux(u.sew === 1.U && !r.f1(31,16).andR, 0x7e00.U, r.f1)
+  val canonical16 = Mux(u.funct6 === OPFFunct6.fwmaccbf16.asUInt, 0x7fc0.U, 0x7e00.U)
+  val scalarFp = Mux(u.sew === 1.U && !r.f1(31,16).andR, canonical16, r.f1)
   u.rs1_data := Mux(!u.vmu && f3 === OPFVF, scalarFp, x1)
   u.rm := Mux(u.isOpf, r.frm, state.vxrm)
   u.emul := Mux(t.vlmul_sign, 0.U, t.vlmul_mag)

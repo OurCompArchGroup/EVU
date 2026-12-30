@@ -11,9 +11,9 @@ import xiangshan.evu.common._
 import xiangshan.evu.insns._
 import xiangshan.evu.{EvuLowPrecision, EvuNative}
 
-/** Map architectural sources to collectors before the wide data path. Both
-  * FMA forms read the same two equal-width groups, but vd is either the
-  * addend (vfmacc) or the multiplicand (vfmadd). Never rename the write.
+/** Map architectural sources to collectors before the wide data path.
+  * Only the equal-width multiplicand forms (vfmadd etc.) swap read ports.
+  * All accumulators keep vd on port 3. Never rename the write.
   */
 private[backend] object ExecuteReadPorts {
   def canSwap(insns: Seq[VectorInstruction]): Boolean = insns.exists(_.props.contains(FmaVdMultiplicand.Y))
@@ -192,9 +192,10 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   // The split integer pipe can prepare VS2 one group ahead. Gather still
   // consumes a live index, so it bypasses this sequential address entirely.
   private val supportsExp2 = supported_insns.exists(i => FEXP2_V.props.forall(i.props.contains))
+  private val supportsWideAcc = !reductionOnly && supported_insns.exists(i => FWMACCBF16.props.forall(i.props.contains))
   private val streamVs2 = Option.when(usesPerm)(
     Reg(UInt(log2Ceil(egsTotal).W)))
-  require(streamVs2.isEmpty || (!packCapable && !supportsExp2), "Streamed VS2 assumes a zero base except for slides")
+  require(streamVs2.isEmpty || (!packCapable && !supportsExp2 && !supportsWideAcc), "Streamed VS2 assumes a zero base except for slides")
   val acc_fold  = Reg(Bool())
   val acc_direct = RegInit(false.B)
   val acc_fold_id = Reg(UInt(log2Ceil(dLenB).W))
@@ -254,6 +255,13 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   // in the existing capture registers until the next issue changes source EG.
   private val keepPackedSources = packedProduct && !tail && !io.dis.fire &&
     (eidx >> dLenOffBits) === (next_eidx >> dLenOffBits)
+  // FP32 lanes consume a packed BF16 row in two issues. EXP2 needs only
+  // vs2, VF broadcasts its scalar, VV holds both sources. Never hold old vd.
+  private val keepHalfRow = if (supportsExp2 || supportsWideAcc) {
+    !tail && !io.dis.fire && vs2_eew === 1.U && incr_eew === 2.U &&
+      (eidx >> (dLenOffBits - 1)) === (next_eidx >> (dLenOffBits - 1))
+  } else false.B
+  private val keepSource1 = inst.scalarVrfSource || keepPackedSources || (supportsWideAcc.B && keepHalfRow)
   val sourceIndex = Mux(packedSource, eidx >> 1, eidx)
   val nextSourceIndex = Mux(packedSource, next_eidx >> 1, next_eidx)
   // Expanding a byte or nibble consumes only part of the captured VRF group.
@@ -263,12 +271,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   private val keepSource2 = if (packedCvtReads) {
     keepPackedSources || (lowPrecision && vs2_eew === 0.U && !tail && !io.dis.fire &&
       (sourceIndex >> dLenOffBits) === (nextSourceIndex >> dLenOffBits))
-  } else if (supportsExp2) {
-    // BF16 EXP2 uses the FP32 lanes twice. Retain the original source
-    // across both writes, including an in-place, partially masked row.
-    !tail && !io.dis.fire && vs2_eew === 1.U && incr_eew === 2.U &&
-      (eidx >> (dLenOffBits - 1)) === (next_eidx >> (dLenOffBits - 1))
-  } else keepPackedSources
+  } else keepPackedSources || keepHalfRow
   val atTail = valid && tail && !inst.reduction
 
   io.dis.ready := dispatchReady(valid)
@@ -456,7 +459,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   } .elsewhen (io.iss.fire) {
     valid := !tail
     head := false.B
-    rvs1Captured := (inst.scalarVrfSource || keepPackedSources) && rvs1Captured && !io.dis.fire
+    rvs1Captured := keepSource1 && rvs1Captured && !io.dis.fire
     rvs2Captured := keepSource2 && rvs2Captured
     rvdCaptured := false.B
     rvmCaptured := false.B
@@ -623,7 +626,7 @@ class ExecuteSequencer(allInsns: Seq[VectorInstruction], maxPipeDepth: Int, nFUs
   val keepOperands = !io.iss.fire && !io.dis.fire
   when (io.rvs1.req.fire) {
     rvs1Data.foreach(_ := io.rvs1.resp)
-    rvs1Captured := !io.dis.fire && (keepOperands || inst.scalarVrfSource || keepPackedSources)
+    rvs1Captured := !io.dis.fire && (keepOperands || keepSource1)
     when((inst.scalarVrfSource || tail) && !io.dis.fire) { rvs1_mask := 0.U }
   }
   when (io.rvs2.req.fire) { rvs2Data := io.rvs2.resp; rvs2Captured := keepOperands || keepSource2 }

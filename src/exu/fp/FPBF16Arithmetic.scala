@@ -7,6 +7,18 @@ import xiangshan.evu.EvuLowPrecision
 import xiangshan.evu.insns.VectorInstruction
 import yunsuan.vector.lowparith.BF16Arithmetic
 
+/** Input wiring for FP32 consumers of packed BF16. Preserve the signalling
+  * bit: only the consuming operation may quiet a NaN and raise NV.
+  */
+private[exu] object BF16Row {
+  def expand(row: UInt, eidx: UInt): UInt = {
+    val lanes = row.getWidth / 32
+    require(row.getWidth % 64 == 0 && isPow2(lanes))
+    val half = row.asTypeOf(Vec(2, UInt((lanes * 16).W)))(eidx(log2Ceil(lanes)))
+    VecInit(half.asTypeOf(Vec(lanes, UInt(16.W))).map(x => Cat(x, 0.U(16.W)))).asUInt
+  }
+}
+
 case object FPBF16ArithmeticFactory extends FunctionalUnitFactory {
   val latency = 1 + 2 // EXU operand register, then BF16Arithmetic
   def insns: Seq[VectorInstruction] = EvuLowPrecision.entries.filter(_.bf16Arithmetic)

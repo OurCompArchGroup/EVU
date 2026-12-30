@@ -29,7 +29,8 @@ object EvuOpClass {
       .elsewhen(f6 === OPFFunct6.fmax) { id := Mux(e0, 8.U, 2.U) }
       .elsewhen(f6 === OPFFunct6.funary1 && FEXP2_V.matches(op.rs1)) { id := Mux(e0, 9.U, 3.U) }
       .elsewhen(f6.isOneOf(OPFFunct6.fmadd, OPFFunct6.fnmadd, OPFFunct6.fmsub, OPFFunct6.fnmsub,
-        OPFFunct6.fmacc, OPFFunct6.fnmacc, OPFFunct6.fmsac, OPFFunct6.fnmsac)) { id := Mux(e0, 10.U, 4.U) }
+        OPFFunct6.fmacc, OPFFunct6.fnmacc, OPFFunct6.fmsac, OPFFunct6.fnmsac,
+        OPFFunct6.fwmaccbf16)) { id := Mux(e0, 10.U, 4.U) }
       .elsewhen(e0) { id := 10.U }
     when(op.acc) {
       id := Mux(f6.isOneOf(OPFFunct6.fredusum, OPFFunct6.fredosum, OPFFunct6.fwredusum, OPFFunct6.fwredosum),

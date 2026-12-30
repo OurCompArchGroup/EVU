@@ -3,7 +3,7 @@ package xiangshan.evu.frontend
 import chisel3._
 import chisel3.util._
 import freechips.rocketchip.util._
-import xiangshan.evu.common.{VectorConsts, VectorIssueInst}
+import xiangshan.evu.common.{OPFFunct6, VectorConsts, VectorIssueInst}
 
 /** Public OP-V forms. Never accept an instruction just because the internal
   * FU decoder recognizes its bits: several of its tags are private operations.
@@ -36,7 +36,8 @@ private[frontend] object RvvDecode {
     val reduce = (mv && f < 8.U) || (fv && ops(1, 3, 5, 7))
     val slide = (vi || vx) && ops(14, 15)
     val gather = (vv || vi || vx) && f === 12.U
-    val widen = ((mv || mx) && ops(48, 49, 50, 51, 59) ||
+    val wideAcc = (fv || vf) && f === OPFFunct6.fwmaccbf16.asUInt && sew === 1.U
+    val widen = wideAcc || ((mv || mx) && ops(48, 49, 50, 51, 59) ||
       fv && f === 18.U && a.isOneOf(12.U,13.U)) && sew < 2.U
     val narrow = ((vv || vx || vi) && f(5,2) === 11.U ||
       fv && f === 18.U && a.isOneOf(20.U,21.U,29.U)) && sew < 2.U
@@ -44,9 +45,9 @@ private[frontend] object RvvDecode {
     val funary = fv && (f === 19.U && a.isOneOf(0.U, 4.U, 5.U, 16.U) ||
       f === 18.U && sew === 2.U && a.isOneOf(0.U, 1.U, 2.U, 3.U, 6.U, 7.U))
     val fp = (fv || vf) && (ops(0, 2, 4, 6, 8, 9, 10, 32, 36) || f(5,3) === 5.U) || vf && ops(33, 39)
-    // BF16 to/from FP32 uses its own converter. Neither direction reads FP16.
+    // BF16 conversion and accumulation do not require FP16.
     val bf16Convert = fv && f === 18.U && a.isOneOf(13.U, 29.U)
-    val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || (sew === 1.U && (half || bf16Convert))))
+    val legalFp = !u.isOpf || (frm <= 4.U && (sew === 2.U || wideAcc || (sew === 1.U && (half || bf16Convert))))
     val selected = logic || arithmetic || shift || product || compare || move || reduce || slide || gather ||
       widen || narrow || extend || funary || fp || maskLogic
 
@@ -67,12 +68,15 @@ private[frontend] object RvvDecode {
     // All enabled widening forms double EEW. Given both alignments, the
     // high half is the only overlapping whole source with a different base.
     def highSource(src: UInt, m: UInt, whole: Bool) = !overlap(src, m) || (whole && src =/= d)
+    // Reading the old wide vd rules out even a high-half alias: a source
+    // register cannot supply two different EEWs to the same instruction.
+    val canAliasHigh = !t.vlmul_sign && !wideAcc
     // A predicate already reads v0 at EEW=1. A reduction seed is a real
     // vector source even though it is not subject to group alignment.
     val maskOK = u.vm || (b.orR && (!(usesA || reduce) || a.orR) && (d.orR || reduce || compare))
     val legalGroups = (!(widen || narrow) || mag =/= 3.U) &&
       (!compare || (lowDest(b, mask) && (!usesA || lowDest(a, mask)))) &&
-      (!widen || (highSource(b, wide, !t.vlmul_sign) && (!usesA || highSource(a, wide, !t.vlmul_sign)))) &&
+      (!widen || (highSource(b, wide, canAliasHigh) && (!usesA || highSource(a, wide, canAliasHigh)))) &&
       // A .wv shift cannot read any register as both SEW and 2*SEW.
       (!narrow || (lowDest(b, wide) && (!vv || ((a ^ b) & ~wide).orR))) &&
       (!extend || highSource(b, mask, mag.orR)) &&
