@@ -10,8 +10,8 @@ import xiangshan.evu.common._
 import xiangshan.evu.mem.VectorMemIO
 
 /** Native small-core port. Only irrevocable vector operations may enter.
-  * Issued commands cannot fault; a local result (including any exception)
-  * fences younger requests. Backend tags survive until ordered retirement.
+  * Backend tags survive until ordered retirement. A legal vset may overlap
+  * non-faulting work; CSR accesses, walks and exceptions remain fences.
   */
 class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams {
   val io = IO(new Bundle {
@@ -51,13 +51,25 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   scalar.io.start.bits := front.io.issue
   val next = Reg(new RvvState)
   val response = Reg(new RvvResponse)
+  // One vset uses the existing local result slot. Its position is the gap
+  // before the next VAT allocation, not another backend operation. Younger
+  // commands see the new configuration, while io.state follows retirement.
+  val configPending = RegInit(false.B)
+  val configAt = Reg(chiselTypeOf(head))
+  val configHead = configPending && configAt === head
+  when(configPending) {
+    front.io.state.config := next.config
+    front.io.state.start := 0.U
+  }
   val run = front.io.execute
   when(io.request.fire && run && !front.io.issue.vmu) {
     assert(VectorExtension.owns(io.request.bits.word) ===
       (VectorExtension.privateTag(front.io.issue) || front.io.issue.scalarVrfSource))
   }
-  // Do not resample a non-zero vstart or old CSR value on a younger request.
-  val allowed = !io.drain && !local && Mux(run, !full && (!pending || !state.start.orR), !pending)
+  // Only a successful vset is independent of all pending flags and data.
+  val canRun = !full && (!pending || !state.start.orR)
+  val canBuffer = !configPending && (!pending || front.io.configure)
+  val allowed = !io.drain && !local && Mux(run, canRun, canBuffer)
   io.request.ready := allowed && (!run || engine.io.issue.ready)
   walk.io.start.valid := io.request.fire && front.io.walk
   walk.io.start.bits := front.io.issue
@@ -78,7 +90,9 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
     tail := tail + 1.U
   }
   when(io.request.fire && !run) {
-    local := true.B
+    local := !front.io.configure
+    configPending := front.io.configure
+    configAt := tail
     response := front.io.result
     next := front.io.next
   }
@@ -96,7 +110,7 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   val width = 1 << vParams.vatSz
   val releases = engine.io.completed.map(c => Mux(c.valid, UIntToOH(c.bits, width), 0.U)).reduce(_ | _)
   val done = RegInit(0.U(width.W))
-  val ready = pending && done(head)
+  val ready = pending && done(head) && !configHead
   walk.io.completed := ready && walk.io.busy
   when(walk.io.fault.valid) {
     response.trap := true.B
@@ -104,13 +118,13 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
     response.tval := walk.io.fault.bits.address
     next.start := walk.io.fault.bits.index
   }
-  val retire = io.response.fire && !local || walk.io.completed
+  val retire = io.response.fire && !local && !configHead || walk.io.completed
   done := (done | RegNext(releases, 0.U(width.W))) & ~Mux(retire, UIntToOH(head, width), 0.U)
   engine.io.completionVat.valid := ready
   engine.io.completionVat.bits := head
-  io.response.valid := !walk.io.busy && Mux(local, !scalar.io.busy, ready)
+  io.response.valid := !walk.io.busy && Mux(local, !scalar.io.busy, configHead || ready)
   io.response.bits := response
-  when(!local) {
+  when(!local && !configHead) {
     io.response.bits := 0.U.asTypeOf(new RvvResponse)
     io.response.bits.pc := pcs(head)
     io.response.bits.flags := engine.io.completionFflags
@@ -118,16 +132,26 @@ class EvuRvvTop(implicit p: Parameters) extends CoreModule with HasVectorParams 
   }
   when(io.response.fire) {
     when(local) { state := next; local := false.B }
+    .elsewhen(configHead) {
+      // Older saturations can arrive after admission. Do not restore the
+      // vxsat snapshot taken when vset was accepted.
+      state.config := next.config
+      state.start := 0.U
+      configPending := false.B
+    }
     .otherwise {
       state.start := 0.U
       state.vxsat := state.vxsat || engine.io.completionVxsat
     }
   }
-  io.busy := pending || local || engine.io.busy
+  io.busy := pending || local || configPending || engine.io.busy
   when(io.drain) {
     assert(!io.request.fire && (!engine.io.issue.fire || walk.io.busy))
     when(!io.busy) { assert(!io.response.valid && !scalar.io.busy && !walk.io.busy) }
   }
   when(retire) { head := head + 1.U }
+  when(configPending) { assert(!local && !walk.io.busy && !scalar.io.busy && !response.trap) }
+  when(configHead) { assert(!retire && !engine.io.completionVat.valid) }
+  when(front.io.configure) { assert(!run && !front.io.result.trap && !front.io.walk && !front.io.extract) }
   assert(!(pending && local && !walk.io.busy))
 }

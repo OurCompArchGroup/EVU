@@ -77,8 +77,8 @@ class RvvState(implicit p: Parameters) extends CoreBundle {
   val vxsat = Bool()
 }
 
-/** Pure decode. The commit unit serializes configuration/CSR writes and
-  * drains exceptions in order. All ordinary operations snapshot the same state.
+/** Pure decode. Each operation snapshots the youngest accepted configuration.
+  * The commit unit owns the architectural state and serializes CSR accesses.
   */
 class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParams {
   require(vParams.evu.profile == EvuProfile.Packed && eLen == 32 && vLen == 4096)
@@ -87,6 +87,7 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
     val state = Input(new RvvState)
     val next = Output(new RvvState)
     val issue = Output(new VectorIssueInst)
+    val configure = Output(Bool())
     val execute = Output(Bool())
     val extract = Output(Bool())
     val walk = Output(Bool())
@@ -265,6 +266,7 @@ class RvvFrontend(implicit p: Parameters) extends CoreModule with HasVectorParam
     io.issue.rs1_data := a
   }
   result.trap := !legal
+  io.configure := cfg && r.vs && configOK
   when(result.trap) {
     io.next := state
     result.rd := 0.U
