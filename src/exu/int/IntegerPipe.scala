@@ -178,7 +178,7 @@ case object IntegerPipeFactory extends FunctionalUnitFactory {
 
   def baseInsns = Seq(
     ADD.VV, ADD.VX, ADD.VI, SUB.VV, SUB.VX, RSUB.VX, RSUB.VI,
-    NEXT.VV, // TODO these don't support all SEWs
+    IntegerExtend,
     MSEQ.VV, MSEQ.VX, MSEQ.VI, MSNE.VV, MSNE.VX, MSNE.VI,
     MSLTU.VV, MSLTU.VX, MSLT.VV, MSLT.VX,
     MSLEU.VV, MSLEU.VX, MSLEU.VI, MSLE.VV, MSLE.VX, MSLE.VI,

@@ -63,7 +63,10 @@ object ADC       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.adc)  
 object MADC      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.madc)    , DoSub.N, Averaging.N, CarryIn.Y, AlwaysCarryIn.N, SetsWMask.N, WritesAsMask.Y) }
 object SBC       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sbc)     , DoSub.Y, Averaging.N, CarryIn.Y, AlwaysCarryIn.Y, SetsWMask.N) }
 object MSBC      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.msbc)    , DoSub.Y, Averaging.N, CarryIn.Y, AlwaysCarryIn.N, SetsWMask.N, WritesAsMask.Y) }
-object NEXT      extends OPMInstruction    { val props = Seq(F6(OPMFunct6.xunary0) , RS1(BitPat("b00???")), UsesNarrowingSext.Y) }
+// vs1 encodes the extension ratio and sign. It is not a VRF operand.
+object IntegerExtend extends VectorInstruction {
+  val props = Seq(F6(OPMFunct6.xunary0), F3(VectorConsts.OPMVV), RS1(BitPat("b001??")), UsesNarrowingSext.Y)
+}
 object SLL       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sll)     , UsesShift.Y, ShiftsLeft.Y, ScalingShift.N) }
 object SRA       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sra)     , UsesShift.Y, ShiftsLeft.N, ScalingShift.N) }
 object SRL       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.srl)     , UsesShift.Y, ShiftsLeft.N, ScalingShift.N, ZextImm5.Y) }
