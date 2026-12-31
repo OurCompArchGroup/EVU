@@ -1,0 +1,130 @@
+package xiangshan.evu
+
+import chisel3._
+import chisel3.util._
+import freechips.rocketchip.util._
+import xiangshan.evu.common.{VectorConsts, VectorIssueInst}
+import xiangshan.evu.insns.FEXP2_V
+
+/** CUSTOM-0 in the single-VRF profile. The instruction supplies all register
+  * indices. No scalar register file access, second vtype or hidden scale CSR.
+  * Both MX directions share the format ordinal. SCALE supports the first four.
+  */
+object VectorExtension {
+  // Arithmetic owns funct6 0x09. Bit 25 is vm for every lane operation.
+  // Packed layout transforms and group operations have no implicit predicate.
+  private val arithmetic = 0x09
+  private val unary = 0x14
+  private val quantize = 0x15
+  private val expand = 0x16
+  // 0x17 is retired. Keep it routed here so it traps even with VL=0.
+  private val pack = 0x18 // bit 25 is line[3]
+  def owns(word: UInt): Bool = word(6,0) === 0x0b.U && word(31,26) >= arithmetic.U && word(31,26) <= (pack >> 1).U
+
+  // Only a lowered extension may issue these internal tags. Broadcasting
+  // deliberately uses a standard arithmetic tag plus scalarVrfSource.
+  def privateTag(op: VectorIssueInst): Bool = {
+    val f = op.funct3
+    val g = op.funct6
+    EvuNative.usesDescriptor(f) || EvuBlock.amax(f, g) || EvuBlock.pack(f, g) ||
+      EvuLowPrecision.backend(f, g, op.rs1) ||
+      (f === VectorConsts.OPFVV && g === 19.U && FEXP2_V.matches(op.rs1))
+  }
+
+  // A format either has a dedicated lowp tag or uses a block mode. Bind the
+  // former by actual format and direction, independently of the ABI 2 opcode.
+  private sealed trait Storage
+  private case class Direct(format: Int) extends Storage
+  private case class Descriptor(enc: Int, dec: Int) extends Storage
+  private val raw = (0 to 5).map(Direct(_)) ++ Seq(Descriptor(16,18), Descriptor(17,19))
+  private val mx = Seq(
+    Direct(4), Descriptor(29,30), Direct(3), Direct(2), // MXFP4, MXINT4 q/4, MXE5M2, MXE4M3
+    Descriptor(27,28), Descriptor(20,22), Descriptor(21,23)) // MXINT4 q, MXE2M3, MXE3M2
+  private val scaleModes = Seq(EvuNative.mxFp4Scale, EvuNative.mxInt4Q2Scale,
+    EvuNative.mxE5M2Scale, EvuNative.mxE4M3Scale)
+
+  /** Lower into the existing FU fields; legality is independent of VL=0.
+    * SCALE consumes one issue. Conversions stream their actual VL;
+    * a G32 q/4 conversion takes two issues on the same 16 FP32 lanes.
+    */
+  def decode(in: VectorIssueInst, out: VectorIssueInst, half: Bool): Bool = {
+    val group = in.bits(31,25)
+    val sub = in.funct3
+    val arg = in.rs1
+    val vl = in.vconfig.vl
+    val t = in.vconfig.vtype
+    val lane = in.funct6 === arithmetic.U
+    val exp = lane && sub === 3.U
+    val bfExp = exp && arg === 1.U && in.sew === 1.U
+    val bf16 = lane && sub < 2.U
+    val masked = lane && !in.vm
+    val amax = group === unary.U && sub === 4.U && arg < 4.U
+    val line = group(6,1) === (pack >> 1).U
+    val index = Cat(group(0), sub)
+    val scale = group === unary.U && sub === 2.U && arg < scaleModes.size.U
+    val scaled = group.isOneOf(quantize.U, expand.U)
+    val binaryOp = lane && sub < 3.U
+    // Post-reduction broadcast reads vS1[0]. It is not a scalar FP register.
+    val broadcast = lane && sub >= 4.U
+    val twoSources = binaryOp || broadcast || scaled
+    val tags = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
+    val modes = collection.mutable.ArrayBuffer.empty[(Bool, UInt)]
+    def tag(hit: Bool, f6: Int, f3: Int, s1: UInt): Unit =
+      tags += hit -> Cat(f6.U(6.W), s1.pad(5), f3.U(3.W))
+    def convert(hit: Bool, storage: Storage, decode: Boolean, scaled: Boolean): Unit = storage match {
+      case Direct(fmt) =>
+        val Seq(e) = EvuLowPrecision.entries.filter(e => e.isConversion && e.format == fmt &&
+          e.decode == decode && e.scaled == scaled)
+        tag(hit, e.funct6, 0, e.subop.map(_.U).getOrElse(arg))
+      case Descriptor(enc, dec) => modes += hit -> (if (decode) dec else enc).U(8.W)
+    }
+    for ((op, i) <- Seq(EvuLowPrecision.bf16AddFunct6, EvuLowPrecision.bf16MulFunct6,
+      EvuLowPrecision.packedProductFunct6).zipWithIndex) tag(binaryOp && sub === i.U, op, 0, arg)
+    for ((op, i) <- Seq(0, 2, 36, 6).zipWithIndex) tag(broadcast && sub === (i+4).U, op, 1, arg)
+    for ((fmt, i) <- raw.zipWithIndex; dir <- 0 to 1)
+      convert(group === unary.U && sub === dir.U && arg === i.U, fmt, dir == 1, false)
+    for ((fmt, i) <- mx.zipWithIndex) {
+      convert(group === quantize.U && sub === i.U, fmt, false, true)
+      convert(group === expand.U && sub === i.U, fmt, true, true)
+    }
+    for ((m, i) <- scaleModes.zipWithIndex) modes += (scale && arg === i.U) -> m.U(8.W)
+    tag(exp && arg === 0.U, 19, 1, FEXP2_V.selector.U)
+    tag(bfExp, 19, 1, FEXP2_V.bf16Selector.U)
+    tag(amax, 62, 0, arg)
+    tag(line, 63, 0, arg)
+    val mode = Mux1H(modes.toSeq)
+    val blockOp = modes.map(_._1).reduce(_ || _)
+    val b = Mux(twoSources, arg, 0.U)
+    val slot = EvuNative.conversionSlot(mode, vl, scale)
+    val fields = Mux(blockOp, Cat(slot, b, 7.U(3.W)), Mux1H(tags.toSeq))
+    out.bits := Cat(fields(13,8), !masked, in.rs2, fields(7,0), in.rd, VectorConsts.opcVector)
+    out.scalarVrfSource := scaled || broadcast
+    // SCALE reads one FP32 value. Only the issue length changes; the core
+    // keeps the caller's VL. Conversion length and S1 already travel in
+    // vconfig and bits, so only the mode byte belongs on the scalar bus.
+    out.vconfig.vl := Mux(scale, 1.U, vl)
+    out.rs1_data := Mux(line, Cat(index(2,0), index, index(1,0), arg), mode << 8)
+    out.rm := 0.U // fixed RNE, including EXP2
+    val lengthOK = MuxCase(true.B, Seq(
+      amax -> (vl === 64.U), line -> (vl === 16.U),
+      (scaled && sub === 1.U) -> (vl <= 32.U),
+      (blockOp && !scale) -> (vl <= 16.U)))
+    val noOverlap = in.rd =/= in.rs2 && (!twoSources || in.rd =/= arg)
+    // Same-width lanes can read their own destination. A broadcast captures
+    // one word, even when that word is inside a multi-register destination.
+    // EXP2's S1 is a format selector, never a vector source.
+    val maskOK = !masked || (in.rd.orR && in.rs2.orR && (exp || arg.orR))
+    val overlapOK = maskOK && (exp || bf16 || line || broadcast || noOverlap)
+    val valid = tags.map(_._1).reduce(_ || _) || blockOp
+    val align = VecInit(0.U(3.W), 1.U, 3.U, 7.U)(in.emul)
+    val aligned = !((in.rd | in.rs2 | Mux(bf16, arg, 0.U)) & align).orR
+    val halfLanes = in.sew === 1.U && (bf16 || (exp && half) || bfExp)
+    val nativeLanes = halfLanes || (in.sew === 2.U && (exp || broadcast))
+    // Retain e32,m1 for packed operands, including BF16 following an FP32
+    // conversion. Only natural equal-width streams accept a nonzero start.
+    val packed = in.sew === 2.U && !t.vlmul_sign && !t.vlmul_mag.orR
+    val restart = exp || (bf16 && in.sew === 1.U)
+    valid && (packed || (nativeLanes && aligned)) && (restart || !in.vstart.orR) &&
+      overlapOK && (vl === 0.U || lengthOK)
+  }
+}

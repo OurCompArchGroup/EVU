@@ -53,7 +53,8 @@ class InstructionPrefetch(insns: Seq[VectorInstruction])(implicit p: Parameters)
   // use the demand port without speculatively fetching an entire row.
   val enabled = Seq(next.renv1 && !next.reads_vs1_mask && !next.scalarVrfSource,
     next.renv2 && !next.reads_vs2_mask, next.renvd)
-  val registers = Seq(next.rs1, next.rs2, next.rd)
+  val (read2, read3) = ExecuteReadPorts.names(next, insns)
+  val registers = Seq(next.rs1, read2, read3)
   for (port <- 0 until 3) {
     val index = if (port == 1) sourceIndex else 0.U
     val eg = Wire(UInt(log2Ceil(egsTotal).W))

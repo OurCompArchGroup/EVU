@@ -69,6 +69,9 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
     Module(new EvuVectorSubsystem()(saturnP))
   }
   saturn.io.commandHead := io.commandHead
+  saturn.io.retiredRead.req.valid := false.B
+  saturn.io.walkBytes := ~0.U(saturn.io.walkBytes.getWidth.W)
+  saturn.io.retiredRead.req.bits := 0.U.asTypeOf(saturn.io.retiredRead.req.bits)
   saturn.io.commandTail := io.commandTail
   saturn.io.reportHead.foreach(_ := io.reportHead.get)
   io.scheduleRelease := saturn.io.scheduleRelease
@@ -171,7 +174,8 @@ class EvuVectorBackend(p: EvuParams)(implicit xsParameters: Parameters) extends 
   operation := 0.U.asTypeOf(operation)
   operation.vat := cmd.jobId
   operation.bits := Mux(isMemory, EvuSaturnMemory.encode(cmd), Mux(native, EvuNative.encode(cmd), vectorBits))
-  operation.vconfig.vl := Mux(native, (p.dlenBits / 32).U, localVl)
+  val oneIssue = native && (EvuNative.isDotMode(nativeMode) || EvuNative.isScaleMode(nativeMode))
+  operation.vconfig.vl := Mux(oneIssue, (p.dlenBits / 32).U, localVl)
   operation.scalarVrfSource := cmd.aux(5) || EvuLowPrecision.scaled(cmd.opcode) || nativeScale
   operation.vconfig.vtype.vill := io.vill
   operation.vconfig.vtype.vma := io.vma

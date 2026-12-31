@@ -63,7 +63,10 @@ object ADC       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.adc)  
 object MADC      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.madc)    , DoSub.N, Averaging.N, CarryIn.Y, AlwaysCarryIn.N, SetsWMask.N, WritesAsMask.Y) }
 object SBC       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sbc)     , DoSub.Y, Averaging.N, CarryIn.Y, AlwaysCarryIn.Y, SetsWMask.N) }
 object MSBC      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.msbc)    , DoSub.Y, Averaging.N, CarryIn.Y, AlwaysCarryIn.N, SetsWMask.N, WritesAsMask.Y) }
-object NEXT      extends OPMInstruction    { val props = Seq(F6(OPMFunct6.xunary0) , RS1(BitPat("b00???")), UsesNarrowingSext.Y) }
+// vs1 encodes the extension ratio and sign. It is not a VRF operand.
+object IntegerExtend extends VectorInstruction {
+  val props = Seq(F6(OPMFunct6.xunary0), F3(VectorConsts.OPMVV), RS1(BitPat("b001??")), UsesNarrowingSext.Y)
+}
 object SLL       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sll)     , UsesShift.Y, ShiftsLeft.Y, ScalingShift.N) }
 object SRA       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sra)     , UsesShift.Y, ShiftsLeft.N, ScalingShift.N) }
 object SRL       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.srl)     , UsesShift.Y, ShiftsLeft.N, ScalingShift.N, ZextImm5.Y) }
@@ -81,7 +84,7 @@ object MINU      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.minu) 
 object MIN       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.min)     , UsesMinMax.Y, CmpLess.Y) }
 object MAXU      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.maxu)    , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
 object MAX       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.max)     , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
-object MERGE     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.merge)   , AlwaysReadsVM.Y, UsesMerge.Y, SetsWMask.N) }
+object MERGE     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.merge)   , UsesMerge.Y, SetsWMask.N) }
 object SADDU     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.saddu)   , DoSub.N, Averaging.N, CarryIn.N, UsesSat.Y) }
 object SADD      extends OPIInstruction    { val props = Seq(F6(OPIFunct6.sadd)    , DoSub.N, Averaging.N, CarryIn.N, UsesSat.Y) }
 object SSUBU     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.ssubu)   , DoSub.Y, Averaging.N, CarryIn.N, UsesSat.Y) }
@@ -101,7 +104,7 @@ object REDMINU   extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmin
 object REDMIN    extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmin)  , Reduction.Y, AccInitPos.Y  , UsesMinMax.Y, CmpLess.Y) }
 object REDMAXU   extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmaxu) , Reduction.Y, AccInitZeros.Y, UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
 object REDMAX    extends OPMInstruction    { val props = Seq(F6(OPMFunct6.redmax)  , Reduction.Y, AccInitNeg.Y  , UsesMinMax.Y, CmpLess.Y, Swap12.Y) }
-object FMERGE    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmerge)  , AlwaysReadsVM.Y, UsesMerge.Y, SetsWMask.N) }
+object FMERGE    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmerge)  , UsesMerge.Y, SetsWMask.N) }
 
 
 object AND       extends OPIInstruction    { val props = Seq(F6(OPIFunct6.and)     , BWAnd.Y) }
@@ -153,43 +156,48 @@ object MSIF      extends VectorInstruction { val props = Seq(F6(OPMFunct6.munary
 object IOTA      extends VectorInstruction { val props = Seq(F6(OPMFunct6.munary0)  , F3(VectorConsts.OPMVV), RS1(16.U(5.W)), ReadsVS2AsMask.Y) }
 object ID        extends VectorInstruction { val props = Seq(F6(OPMFunct6.munary0)  , F3(VectorConsts.OPMVV), RS1(17.U(5.W)), ReadsVS2AsMask.Y, ReadsVS2.N) }
 
-object FADD      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fadd)     , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W))) }
-object FSUB      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fsub)     , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(1.U(2.W))) }
-object FRSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.frsub)    , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(2.U(2.W))) }
-object FMUL      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmul)     , FPAdd.N, FPMul.Y, FPSwapVdV2.N, FPFMACmd(0.U(2.W))) }
-object FMACC     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmacc)    , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), ReadsVD.Y) }
-object FNMACC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmacc)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(3.U(2.W)), ReadsVD.Y) }
-object FMSAC     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmsac)    , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(1.U(2.W)), ReadsVD.Y) }
-object FNMSAC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmsac)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(2.U(2.W)), ReadsVD.Y) }
-object FMADD     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmadd)    , FPAdd.Y, FPMul.Y, FPSwapVdV2.Y, FPFMACmd(0.U(2.W)), ReadsVD.Y) }
-object FNMADD    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmadd)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.Y, FPFMACmd(3.U(2.W)), ReadsVD.Y) }
-object FMSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmsub)    , FPAdd.Y, FPMul.Y, FPSwapVdV2.Y, FPFMACmd(1.U(2.W)), ReadsVD.Y) }
-object FNMSUB    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmsub)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.Y, FPFMACmd(2.U(2.W)), ReadsVD.Y) }
-object FWADD     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwadd)    , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y) }
-object FWSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsub)    , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(1.U(2.W)), Wide2VD.Y) }
-object FWADDW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwaddw)   , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
-object FWSUBW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsubw)   , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(1.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
-object FWMUL     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmul)    , FPAdd.N, FPMul.Y, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y) }
-object FWMACC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmacc)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
-object FWNMACC   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwnmacc)  , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(3.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
-object FWMSAC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmsac)   , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(1.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
-object FWNMSAC   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwnmsac)  , FPAdd.Y, FPMul.Y, FPSwapVdV2.N, FPFMACmd(2.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
-object FREDOSUM  extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredosum) , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Reduction.Y, AccInitZeros.Y, Elementwise.Y) }
-object FREDUSUM  extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredusum) , FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Reduction.Y, AccInitZeros.Y) }
-object FWREDOSUM extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwredosum), FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Reduction.Y, AccInitZeros.Y, Elementwise.Y) }
-object FWREDUSUM extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwredusum), FPAdd.Y, FPMul.N, FPSwapVdV2.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Reduction.Y, AccInitZeros.Y) }
+object FADD      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fadd)     , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W))) }
+object FSUB      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fsub)     , FPAdd.Y, FPMul.N, FPFMACmd(1.U(2.W))) }
+object FRSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.frsub)    , FPAdd.Y, FPMul.N, FPFMACmd(2.U(2.W))) }
+object FMUL      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmul)     , FPAdd.N, FPMul.Y, FPFMACmd(0.U(2.W))) }
+object FMACC     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmacc)    , FPAdd.Y, FPMul.Y, FPFMACmd(0.U(2.W)), ReadsVD.Y) }
+object FNMACC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmacc)   , FPAdd.Y, FPMul.Y, FPFMACmd(3.U(2.W)), ReadsVD.Y) }
+object FMSAC     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmsac)    , FPAdd.Y, FPMul.Y, FPFMACmd(1.U(2.W)), ReadsVD.Y) }
+object FNMSAC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmsac)   , FPAdd.Y, FPMul.Y, FPFMACmd(2.U(2.W)), ReadsVD.Y) }
+object FMADD     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmadd)    , FPAdd.Y, FPMul.Y, FmaVdMultiplicand.Y, FPFMACmd(0.U(2.W)), ReadsVD.Y) }
+object FNMADD    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmadd)   , FPAdd.Y, FPMul.Y, FmaVdMultiplicand.Y, FPFMACmd(3.U(2.W)), ReadsVD.Y) }
+object FMSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmsub)    , FPAdd.Y, FPMul.Y, FmaVdMultiplicand.Y, FPFMACmd(1.U(2.W)), ReadsVD.Y) }
+object FNMSUB    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fnmsub)   , FPAdd.Y, FPMul.Y, FmaVdMultiplicand.Y, FPFMACmd(2.U(2.W)), ReadsVD.Y) }
+object FWADD     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwadd)    , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Wide2VD.Y) }
+object FWSUB     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsub)    , FPAdd.Y, FPMul.N, FPFMACmd(1.U(2.W)), Wide2VD.Y) }
+object FWADDW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwaddw)   , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
+object FWSUBW    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwsubw)   , FPAdd.Y, FPMul.N, FPFMACmd(1.U(2.W)), Wide2VD.Y, Wide2VS2.Y) }
+object FWMUL     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmul)    , FPAdd.N, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y) }
+object FWMACCBF16 extends OPFInstruction   { val props = Seq(F6(OPFFunct6.fwmaccbf16), FPAdd.Y, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y, ReadsVD.Y, SEW(1.U)) }
+object FWMACC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmacc)   , FPAdd.Y, FPMul.Y, FPFMACmd(0.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
+object FWNMACC   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwnmacc)  , FPAdd.Y, FPMul.Y, FPFMACmd(3.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
+object FWMSAC    extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwmsac)   , FPAdd.Y, FPMul.Y, FPFMACmd(1.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
+object FWNMSAC   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwnmsac)  , FPAdd.Y, FPMul.Y, FPFMACmd(2.U(2.W)), Wide2VD.Y, ReadsVD.Y) }
+object FREDOSUM  extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredosum) , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Reduction.Y, AccInitZeros.Y, Elementwise.Y) }
+object FREDUSUM  extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredusum) , FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Reduction.Y, AccInitZeros.Y) }
+object FWREDOSUM extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwredosum), FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Reduction.Y, AccInitZeros.Y, Elementwise.Y) }
+object FWREDUSUM extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fwredusum), FPAdd.Y, FPMul.N, FPFMACmd(0.U(2.W)), Wide2VD.Y, Reduction.Y, AccInitZeros.Y) }
 
-object FDIV      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fdiv)     , FPSwapVdV2.N, FPAdd.N, FPMul.N) }
-object FRDIV     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.frdiv)    , FPSwapVdV2.Y, FPAdd.N, FPMul.N) }
-object FSQRT_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 0.U(5.W)), FPSwapVdV2.N, FPAdd.N, FPMul.N) }
-// Private Saturn encoding; software continues to use the xv.exp2 envelope.
+object FDIV      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fdiv)     , FPAdd.N, FPMul.N) }
+object FRDIV     extends OPFInstruction    { val props = Seq(F6(OPFFunct6.frdiv)    , FPReverseDiv.Y, FPAdd.N, FPMul.N) }
+object FSQRT_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 0.U(5.W)), FPAdd.N, FPMul.N) }
+// Internal unary selectors. Only the extension decoder can generate BF16.
 object FEXP2_V extends VectorInstruction {
   val selector = 8
-  val props = Seq(F6(OPFFunct6.funary1), F3(VectorConsts.OPFVV), RS1(selector.U(5.W)))
+  val bf16Selector = 9
+  def matches(rs1: UInt): Bool = rs1 === selector.U || rs1 === bf16Selector.U
+  private def fields(s: Int) = Seq(F6(OPFFunct6.funary1), F3(VectorConsts.OPFVV), RS1(s.U(5.W)))
+  val props = fields(selector)
+  val bf16 = new VectorInstruction { val props = fields(bf16Selector) :+ SEW(1.U) }
 }
-object FRSQRT7_V extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 4.U(5.W)), FPSwapVdV2.N) }
-object FREC7_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 5.U(5.W)), FPSwapVdV2.N) }
-object FCLASS_V  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1(16.U(5.W)), FPSwapVdV2.N, FPAdd.N, FPMul.N, FPSpecRM(1.U(3.W))) }
+object FRSQRT7_V extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 4.U(5.W))) }
+object FREC7_V   extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1( 5.U(5.W))) }
+object FCLASS_V  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary1)  , F3(VectorConsts.OPFVV), RS1(16.U(5.W)), FPAdd.N, FPMul.N, FPSpecRM(1.U(3.W))) }
 
 object FMIN      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmin)     , FPComp.Y, FPCompMin.Y, FPAdd.N, FPMul.N, FPSpecRM(0.U(3.W))) }
 object FMAX      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fmax)     , FPComp.Y, FPCompMin.N, FPAdd.N, FPMul.N, FPSpecRM(1.U(3.W))) }
@@ -205,9 +213,12 @@ object MFGE      extends OPFInstruction    { val props = Seq(F6(OPFFunct6.mfge) 
 object FREDMIN   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredmin)  , FPComp.Y, FPCompMin.Y, Reduction.Y, FPAdd.N, FPMul.N, FPSpecRM(0.U(3.W))) }
 object FREDMAX   extends OPFInstruction    { val props = Seq(F6(OPFFunct6.fredmax)  , FPComp.Y, FPCompMin.N, Reduction.Y, FPAdd.N, FPMul.N, FPSpecRM(1.U(3.W))) }
 
-object FCVT_SGL  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b00???")), FPAdd.N, FPMul.N) }
-object FCVT_WID  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b01???")), Wide2VD.Y, FPAdd.N, FPMul.N) }
-object FCVT_NRW  extends VectorInstruction { val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(BitPat("b10???")), Wide2VD.N, Wide2VS2.Y, FPAdd.N, FPMul.N) }
+// FCVT and BF16 share funct6. An exact selector gives each operation one owner.
+case class FloatConvert(selector: Int, sew: Int, widen: Boolean = false, narrow: Boolean = false)
+    extends VectorInstruction {
+  val props = Seq(F6(OPFFunct6.funary0), F3(VectorConsts.OPFVV), RS1(selector.U(5.W)), SEW(sew.U),
+    if (widen) Wide2VD.Y else Wide2VD.N, if (narrow) Wide2VS2.Y else Wide2VS2.N)
+}
 
 object SLIDEUP     extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slideup)    , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }
 object SLIDEDOWN   extends OPIInstruction    { val props = Seq(F6(OPIFunct6.slidedown)  , UsesGatherUnit.Y, ReadsVS2.N, Slide.Y) }

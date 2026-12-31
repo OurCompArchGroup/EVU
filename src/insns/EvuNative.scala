@@ -16,6 +16,8 @@ object EvuNative {
   // Private conversion funct6 = 0001BD. The ordinary decoder, second
   // dispatch, IQ and prefetcher all see the same source enables.
   private val convertBase = 4
+  def supportsConversion(insns: Seq[VectorInstruction]): Boolean = insns.exists(i =>
+    i.props.contains(F3(descriptorFunct3.U(3.W))) && i.props.contains(F6(convertBase.U(6.W))))
   def usesDescriptor(funct3: UInt): Bool = funct3 === descriptorFunct3.U
   def isDotOp(funct3: UInt, funct6: UInt): Bool = usesDescriptor(funct3) && funct6 === dotSlot.U
   def isScaleOp(funct3: UInt, funct6: UInt): Bool = usesDescriptor(funct3) && funct6 === scaleSlot.U
@@ -47,7 +49,6 @@ object EvuNative {
     val m = mode(desc)
     Mux(m >= 27.U, m(3, 0) - 3.U, m(2, 0))
   }
-  def operandCount(desc: UInt): UInt = desc(20, 16)
   def dotCount(desc: UInt): UInt = desc(21, 16)
   def expands(mode: UInt): Bool = Mux(mode(3), mode(0), mode(1))
 
@@ -61,10 +62,12 @@ object EvuNative {
       vd =/= desc(4, 0) && vd =/= vs2
   }
 
+  def conversionSlot(m: UInt, vl: UInt, scale: Bool): UInt = Mux(scale, scaleSlot.U,
+    Cat((convertBase >> 2).U(4.W), usesScaleByte(m), preservesNibble(m, vl)))
+
   def encode(cmd: EvuCommand): UInt = {
     val m = mode(cmd.base)
-    val convert = Cat((convertBase >> 2).U(4.W), usesScaleByte(m), preservesNibble(m, cmd.vl))
-    val slot = Mux(isDotMode(m), dotSlot.U, Mux(isScaleMode(m), scaleSlot.U, convert))
+    val slot = Mux(isDotMode(m), dotSlot.U, conversionSlot(m, cmd.vl, isScaleMode(m)))
     Cat(slot, true.B, cmd.vs2, cmd.base(4,0), descriptorFunct3.U(3.W), cmd.vd, VectorConsts.opcVector)
   }
 

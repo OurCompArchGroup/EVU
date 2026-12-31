@@ -1,6 +1,141 @@
 # EVU
 
-This is the ABI 2 external vector unit in XSAI. Start at [EvuTop](src/EvuTop.scala)
+## Small-core RVV port (R12, experimental)
+
+[EvuRvvTop](src/frontend/EvuRvvTop.scala) connects the core to the dispatcher,
+VMU and execution units with **one** 32 × 4096-bit vector file (ELEN 32,
+DLEN 512). [RvvFrontend](src/frontend/RvvFrontend.scala) decodes each request;
+the top commits vector state when the core accepts the response.
+[RvvDecode](src/frontend/RvvDecode.scala) lists the supported OP-V subset;
+this is not a complete Zve32f implementation. Export with `make -C EVU rvv-rtl`
+in an XSAI checkout. The matching project NEMU profile is `CONFIG_EVU_RVV`.
+For direct elaboration, use `VectorParams.rvv(ep)` with the Packed profile
+as in [EvuRvvMain](src/area/EvuRvvMain.scala). `VectorParams(ep)` builds the
+external ABI 2 topology instead.
+
+Submit only irrevocable instructions. Read `operands` to supply scalar operands,
+including raw FLEN=32 bits. Retire responses in order and accrue `flags` on the
+core. A younger command may write the VRF before an older one completes.
+Up to four accepted `vset*` responses can wait behind older operations. Decode
+uses the newest accepted configuration; `state` reports the retired one. A
+full queue can accept another `vset*` the cycle after a response frees space.
+Each response keeps its own PC, destination and VL. The core
+must respect scalar dependencies on the returned VL. CSR accesses, faults,
+scalar reads and memory walks still serialize with pending commands.
+Assert `drain` before interrupts, debug, state saves or an external observer
+that needs the results. It blocks new requests immediately. Keep serving memory
+and accepting responses until `!busy`. This drains accepted work; it does not
+cancel instructions or signal completion of SRAM initialization. Save `vstart`
+and clear it before whole-register stores; restore it last. The core grants normal
+physical memory with safe full-line reads and no late errors. [Memory walk](src/frontend/RvvMemoryWalk.scala)
+groups aligned masked unit strides by VRF row and memory line when the entire
+range is granted. Otherwise it checks active elements in order and reports a
+restart index on the first fault. No MMIO, page translation,
+segment transfers or direct CUTE TR/ACC access are provided by this port.
+
+[Standard FP conversions](src/exu/fp/FPConv.scala) share one I32/U32 ↔ FP32
+datapath and one FP16 ↔ FP32 path. Static RTZ and narrowing round-to-odd
+override rounding on that operation only. The core supplies a legal `frm`.
+BF16 widening and narrowing work independently of `half`. So do
+`vfwcvt.f.x[u].v` at e16: sign or zero extension feeds the I32 converter.
+Use `vsext.vf4` / `vzext.vf4` at e32 to widen bytes directly. The widening
+adds and subtracts `vwadd[u]` / `vwsub[u]` also accept `.wv` and `.wx` at
+e8 and e16. Here VS2 already has the result width. These forms require
+`vstart=0` and aligned groups; the largest destination is m8.
+
+`vfwmaccbf16.vv` and `.vf` use the [FP32 FMA](src/exu/fp/FPFMAPipe.scala)
+for a single rounding of BF16 × BF16 + FP32. Use e16, mf2 through m4,
+`vstart=0`, and a double-width destination disjoint from both narrow sources.
+For `.vf`, supply a NaN-boxed BF16 scalar. Both forms support masking and
+require neither `half` nor CUSTOM-0. FP32 `vfrec7`, `vfrsqrt7` and `vfclass`
+process a row at a time; only active lanes contribute flags.
+
+Equal-width FP16/FP32 supports all eight fused multiply-add variants in VV
+and VF form, plus reverse scalar subtract. Narrowing shifts and clips accept
+vector, scalar or immediate counts at SEW 8 and 16, with `vstart=0`. `vnclip[u]`
+uses `vxrm` and sticks `vxsat` only for active elements. Do not read a register
+at two different element widths in one instruction, including masked data
+reads of v0. This restriction also applies at VL=0.
+
+[CUSTOM-0](src/insns/VectorExtension.scala) uses vector operands D, S2 and S1.
+F7 is hexadecimal. Rounding is fixed RNE where applicable. Unless listed below,
+use e32/m1 and `vstart=0`. A legal VL=0 writes no data.
+
+- `evu.exp2` uses FP16 (e16, mf2–m8, `half=1`) or FP32 (e32, m1–m8).
+  `evu.exp2.bf16` and BF16 add/mul use e16, mf2–m8 independently of `half`.
+  All allow in-place operation and restart. Only BF16 add/mul also have a
+  packed e32/m1 form with `vstart=0`.
+- [BF16 EXP2](src/exu/fp/FPExp2.scala) returns the BF16 bits and accrued flags
+  of widening to FP32, applying the existing FP32 EXP2, and narrowing to BF16
+  at RNE. No intermediate register group or configuration change is visible.
+  Keep the expanded sequence if the next operation consumes FP32. For that
+  sequence, double LMUL in the middle and split BF16 m8 into smaller groups.
+- FP32 broadcast uses e32, m1–m8. Align D and S2 to LMUL. S1 can be any single
+  vector register, even inside D. Its first word is captured once. A restart
+  could read an overwritten word, so `vstart` must be zero.
+- The E4M3FN product expands into FP32. Keep D separate from both inputs.
+
+| F7 | Operation | Operand contract |
+| --- | --- | --- |
+| 12 / 13 | BF16 add/mul, E4M3FN product to FP32, EXP2, FP32 add/sub/mul/max with S1[0] | Bit 25 = vm. Masked lanes retain D and raise no flags. EXP2 (F3=3) uses S1 as a selector: 0 for FP16/FP32, 1 for BF16 at e16 only. Other selectors are reserved. |
+| 14 | RAW conversion, SCALE, AMAX | S1 encodes format or quarter. SCALE converts abs(S2[0]) to one UE8M0 byte without changing VL. AMAX reduces four groups of 16. |
+| 15 / 16 | MX encode / decode | S1 byte 0 supplies the scale. F3 selects the format. |
+| 17 | Retired | All F3 values trap as illegal instructions, even with VL=0. |
+| 18 / 19 | PACK.line | For i={bit 25,F3}, use source group i%4, S1 word i and destination slot i%8. |
+
+MXINT4 **q/4** (`15/1`, `16/1`) accepts up to 32 elements sharing one
+UE8M0 scale in S1 byte 0. Use disjoint D and sources. Encoding puts the
+even element in the low nibble and preserves the last high nibble at odd VL.
+Clear D first if a consumer requires zero padding. Decoding ignores that
+padding. Only active elements affect flags. The 16 lanes take two issues
+for VL 17–32. Signed q (`F3=4`) and the FP6 conversions still stop at 16.
+
+```asm
+li t0, 32
+vsetvli zero, t0, e32, m1, tu, mu
+evu.mx EVU_MXINT4_QDIV4, 3, 1, 2     # 32 FP32 in v1 -> 16 bytes in v3
+evu.mx EVU_MXINT4_QDIV4, 5, 3, 2, 1  # same scale -> 32 FP32 in v5
+```
+
+The RVV port has no block dot unit. Recompile old projection code for its
+target and check rounding and flags. Scaled matrix instructions do not
+necessarily round at the same points as the retired operation. The separate
+ABI 2 Matrix and Packed profiles below still implement block dot.
+
+Example using [GNU assembler macros](software/evu-rvv.inc) with numeric vector
+registers. `v0` holds the predicate; `v3[0]` holds a previously computed FP32
+maximum. Set `frm` to RNE for equivalent rounding on ordinary FP arithmetic.
+
+```asm
+.include "evu-rvv.inc"
+vsetvli t0, a0, e32, m1, tu, mu
+evu.broadcast 1, 4, 1, 3, 1   # v4[i] = v1[i] - v3[0] under v0.t
+evu.exp2 5, 4, 1              # v5[i] = 2^v4[i] under v0.t
+```
+
+For a separate BF16 stream already in v4:
+
+```asm
+vsetvli t0, a0, e16, m1, tu, mu
+evu.exp2.bf16 16, 4           # v16 <- exp2(v4), word 0x2640b80b
+```
+
+For an unmasked BF16 input and an FP32 consumer, keep `e32/m1` for a
+chunk of at most 128 elements. Use disjoint registers and RNE. This avoids
+switching `vtype` for the conversion. Rounding the exponent to BF16 and
+then widening it would lose precision.
+
+```asm
+vsetvli t0, a0, e32, m1, tu, mu
+vle16.v v4, (a1)
+evu.raw EVU_BF16, 8, 4, 1    # BF16 -> FP32
+evu.exp2 16, 8               # FP32 -> FP32
+vse32.v v16, (a2)
+```
+
+## External accelerator (ABI 2)
+
+EVU is the external vector unit in XSAI. Start at [EvuTop](src/EvuTop.scala)
 for command admission, memory requests and completion. Follow a command through
 [EvuVectorBackend](src/backend/EvuVectorBackend.scala) into the vector pipeline.
 
@@ -13,7 +148,7 @@ for command admission, memory requests and completion. Follow a command through
 | Execution | [integer](src/exu/int), [floating point](src/exu/fp), [permute](src/exu/PermuteUnit.scala) | [FP](test/exu/fp), [conversion and reference models](test/exu/fp/cvt) |
 | Memory | [address checks](src/mem/preflight), [VMU and HBL2](src/mem) | [preflight](test/mem/preflight), [memory](test/mem) |
 
-## Configuration
+### ABI 2 configuration
 
 Select one [EvuProfile](src/config/EvuParams.scala). The host decoder, EVCAP,
 [issue paths](src/common/Parameters.scala) and RTL exports use that choice.
@@ -31,7 +166,7 @@ eight 64-bit lanes and four banks per lane. The four memory command credits
 cover jobs; eight HBL2 sources cover individual transactions. Only the VMU
 coalescer handles partial writes; the HBL2 adapter transfers aligned lines.
 
-## Low precision and CUTE
+### ABI 2 low precision and CUTE
 
 The [conversion pipe](src/exu/fp/FPConversionPipe.scala) handles FP32 conversions
 with INT8/UINT8, BF16, FP8 (E4M3FN/E5M2) and FP4 (E2M1). The matrix profile
@@ -49,7 +184,7 @@ data. Keep one scale byte per row and K group in a separate plane.
 | MXFP4 (E2M1), MXINT4 (signed q/4) | UE8M0 | 33, 34 / 1–32 |
 | MXFP8 (E5M2, E4M3FN) | UE8M0 | 35, 36 / 1–32 |
 
-Modes 29/30 convert MXINT4 q/4 (VL 1–16); 27/28 retain signed q.
+ABI 2 modes 29/30 convert MXINT4 q/4 (VL 1–16); 27/28 retain signed q.
 [MatrixBlockDot](src/exu/fp/FPMatrixBlockDot.scala) updates **one FP32 output**
 per instruction (e32/m1, starts at element 0, VL=valid K). Software supplies A and B
 in `vs2` and `descriptor[4:0]`. A distinct destination holds the FP32 seed in
@@ -92,30 +227,35 @@ choosing an engine.
 constraints and worst slacks. If RTL changed without a new run, identify the
 previous baseline and mark the new result pending.
 
-**ABI 2 T (`63afa41`, YunSuan `3d82fba`): whole-unit DC pending.** The
-production RTL differs from C17 in `EvuDispatchAdapter` and `EvuVectorBackend`.
-The dispatch adapter alone measured +38.542 ps setup slack and 454.138 µm²
-at 400 ps. Packed XSAI passed 96 guest images against project NEMU `543b5a77`;
-60 timed workloads and 28 general timing points matched C17.
+**R12 O: standalone `EvuRvvTop`** (RTL `5749a26`, 2026-12-30). Whole-unit
+DC with 32 CM2 VRF banks, H300 ULVT TT 0.85 V / 85 °C, zero wire load,
+400 ps clock, 100 ps setup uncertainty and 50 ps I/O delays. The 500 ps
+row rechecks the same netlist. Total cell area: **314,671.32 µm²**,
+including 24,510.73 µm² of SRAM. These are pre-layout results.
 
-**Last whole-unit measurement: C17** (EVU tree `dff6fb2`, XSTop archive
-SHA-256 prefix `076f9b1ab58a64c0`). Packed `EvuTop`, 32 CM2 VRF banks,
-DC H300 ULVT at TT 0.85 V / 85 °C, ideal clock, zero wire load. Compiled at
-400 ps with 100 ps setup uncertainty and 50 ps I/O delays. The 500 ps row
-uses the same netlist and uncertainty. The interim setup targets at 400 ps
-are −70 ps and then −50 ps. Negative slack is a violation.
-
-| Check | WNS | TNS | Violating endpoints |
+| Check | Worst slack | TNS | Violating endpoints |
 | --- | ---: | ---: | ---: |
-| Setup, 2.5 GHz | −80.441 ps | −6,477.19 ns | 126,485 |
-| Setup, 2 GHz reference | +19.559 ps | 0 ns | 0 |
-| Hold (VRF SRAM D/ADR/WEM/WE) | −38.882 ps | −78.075 ns | 3,013 |
+| Setup, 400 ps | −93.856 ps | −7,649.22 ns | 127,047 |
+| Setup, 500 ps | +6.144 ps | 0 ns | 0 |
+| Hold, VRF macro inputs | −34.950 ps | −81.256 ns | 3,432 |
 
-C17 total cell area was 315,252.89 µm² including 24,510.73 µm² of SRAM.
-The worst setup path was FP32 FMA rounding to writeback. These estimates
-exclude routing. Hold and timing after placement still need physical review.
+The worst setup path is FP32 FMA rounding to writeback. At 400 ps,
+54,469 endpoints miss by more than 70 ps. The 500 ps setup check does
+not establish hold or physical closure. The matching small-core reference
+is `mydu-00/NEMU` at `4f84aba1` with `CONFIG_EVU_RVV=y`.
+
+For the separate ABI 2 `EvuTop`, `evu-v1` (`95fc4c2`) preserves the C17
+baseline used by XSAI `fc7ef270f`. Its whole-unit area was 315,252.89 µm²,
+with −80.441 ps setup at 400 ps and −38.882 ps hold. Those numbers do not
+measure the ABI 2 wrapper on this revision.
 
 ## Build in XSAI
+
+For R12 O, use `mydu-00/XSAI` branch `feat/evu-rvv`. Its `EvuDecoder`
+still targets ABI 2; use `rvv-rtl` for the small-core port. In a separate
+`mydu-00/NEMU` checkout on `feat/evu-rvv` (`351da970`), set `NEMU_HOME`
+to the checkout root and run `make riscv64-xs-evu-rvv-ref_defconfig`
+before `make`. This selects the single-VRF reference used for port replay.
 
 Use an XSAI revision that pins this submodule at `EVU/`. XSAI supplies Mill,
 Rocket Chip, Utility, XSAICache and the shared `yunsuan/` revision. From the
@@ -124,6 +264,7 @@ XSAI root with the project toolchain on PATH:
 ```sh
 make init
 make -C EVU compile
+make -C EVU rvv-rtl  # standalone native RVV port, not the XSTop integration
 make -C EVU test SUITE=evu.EvuCommandTableSpec  # omit SUITE for all EVU suites
 make -C EVU rtl
 make -C EVU soc-rtl

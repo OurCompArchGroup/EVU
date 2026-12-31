@@ -11,8 +11,8 @@ import xiangshan.evu.insns._
 
 case object IntegerMultiplyFactory extends FunctionalUnitFactory {
   val latency = 4
-  def insns = (Seq(MUL.VV, MACC.VV).flatMap(_.restrictSEW(0, 1, 2)) ++
-    WMUL.VV.restrictSEW(0, 1)).map(_.pipelined(latency))
+  def insns = (Seq(MUL.VV, MUL.VX, MACC.VV, MACC.VX).flatMap(_.restrictSEW(0, 1, 2)) ++
+    Seq(WMUL.VV, WMUL.VX).flatMap(_.restrictSEW(0, 1))).map(_.pipelined(latency))
   def generate(implicit p: Parameters) = new SegmentedMultiplyPipe
 }
 /** Modulo addition for integer multiply results. Widening multiplies also

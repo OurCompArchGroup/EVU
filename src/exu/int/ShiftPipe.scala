@@ -92,6 +92,7 @@ class ShiftArray(dLenB: Int) extends Module {
   val rounding_incrs = Reg(Vec(dLenB, Bool()))
   val in_eew_pipe = RegNext(io.in_eew)
   val scaling_pipe = RegNext(io.scaling)
+  val signed_pipe = RegNext(io.signed)
   val narrowing_pipe = RegNext(io.narrowing)
 
   for (i <- 0 until (dLenB >> 3)) {
@@ -108,7 +109,6 @@ class ShiftArray(dLenB: Int) extends Module {
     }
   }
 
-  // EVU has only signed NCLIP.VI and logical NSRL.VI for narrowing.
   // Compare the unrounded high half while incrementing the low half. At
   // the two signed limits the carry into the destination sign bit takes
   // max to max+1 (clip), or min-1 to min (no clip). -1 to 0 also fits.
@@ -121,8 +121,10 @@ class ShiftArray(dLenB: Int) extends Module {
       val inc = rounding_incrs(i * inputBytes)
       val reachesSign = lo(width - 1) || (lo(width - 2, 0).andR && inc)
       val negative = hi(width - 1)
-      val overflow = Mux(negative, !hi.andR || !reachesSign, hi.orR || reachesSign)
-      val limit = Cat(negative, Fill(width - 1, !negative))
+      val signedOverflow = Mux(negative, !hi.andR || !reachesSign, hi.orR || reachesSign)
+      val unsignedOverflow = hi.orR || (lo.andR && inc)
+      val overflow = Mux(signed_pipe, signedOverflow, unsignedOverflow)
+      val limit = Cat(!signed_pipe || negative, Fill(width - 1, !signed_pipe || !negative))
       val clipped = Mux(overflow, limit, lo + inc)
       (Mux(scaling_pipe, clipped, lo), Fill(width / 8, scaling_pipe && overflow))
     }.unzip
@@ -136,8 +138,9 @@ class ShiftArray(dLenB: Int) extends Module {
   io.set_vxsat := Mux(narrowing_pipe, Fill(2, Mux(in_eew_pipe === 2.U, sat16, sat8)), 0.U)
 }
 case object ShiftPipeFactory extends FunctionalUnitFactory {
-  def insns = (Seq(SLL.VV, SRL.VV, SRA.VV).flatMap(_.restrictSEW(0, 1, 2)) ++
-    Seq(NSRL.VI, NCLIP.VI).flatMap(_.restrictSEW(0, 1))).map(_.pipelined(2))
+  def insns = (Seq(SLL, SRL, SRA).flatMap(i => Seq(i.VV, i.VX, i.VI)).flatMap(_.restrictSEW(0, 1, 2)) ++
+    Seq(NSRL, NSRA, NCLIPU, NCLIP).flatMap(i => Seq(i.VV, i.VX, i.VI))
+      .flatMap(_.restrictSEW(0, 1))).map(_.pipelined(2))
   def generate(implicit p: Parameters) = new ShiftPipe
 }
 
@@ -147,32 +150,38 @@ class ShiftPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) {
   val rvs2_eew = io.pipe(0).bits.rvs2_eew
   val vd_eew   = io.pipe(0).bits.vd_eew
 
-  val ctrl = new VectorDecoder(
-    io.pipe(0).bits,
-    supported_insns,
-    Seq(UsesShift, ShiftsLeft, ScalingShift))
+  val ctrl = new VectorDecoder(io.iss.op, supported_insns, Seq(Wide2VS2, ShiftsLeft, ScalingShift))
 
   io.stall := false.B
 
   val shift_arr = Module(new ShiftArray(dLenB))
-  // EVU supports equal-width VV and narrowing NSRL.VI / NCLIP.VI only.
-  // Each shifter consumes the low 3/4/5 bits of its element. Replicate
-  // the immediate per byte so neither the width nor eidx selects a half.
+  // One full row of wide data consumes half a row of SEW shift counts.
+  // Scalar and immediate counts have already been splatted at SEW.
   val op = io.pipe(0).bits
-  val narrowImm = op.funct3 === VectorConsts.OPIVI
+  // Prepare only the half-row selects alongside the EXU input register.
+  // Doubling the byte stride puts the low byte of each count at its 2*SEW
+  // position for both sizes. ShiftUnit consumes at most five bits there.
+  val isNarrow = ctrl.bool(Wide2VS2)
+  val upper = Mux(io.iss.op.vd_eew(0), io.iss.op.eidx(dLenOffBits - 2), io.iss.op.eidx(dLenOffBits - 1))
+  val narrow = RegNext(isNarrow)
+  val lowCounts = RegNext(isNarrow && !upper)
+  val highCounts = RegNext(isNarrow && upper)
+  def spread(half: UInt): UInt = Cat(half.asTypeOf(Vec(dLenB / 2, UInt(8.W))).reverse.map(b => b.pad(16)))
   shift_arr.io.in_eew := rvs2_eew
   shift_arr.io.in := op.rvs2_data
-  shift_arr.io.shamt := Mux(narrowImm, Fill(dLenB, op.rs1.pad(8)), op.rvs1_data)
-  shift_arr.io.narrowing := narrowImm
+  shift_arr.io.shamt := Mux1H(Seq(!narrow -> op.rvs1_data,
+    lowCounts -> spread(op.rvs1_data(dLen/2-1, 0)), highCounts -> spread(op.rvs1_data(dLen-1, dLen/2))))
+  shift_arr.io.narrowing := narrow
   when(io.pipe(0).valid) {
-    assert(rvs2_eew === vd_eew +& narrowImm)
-    assert(!ctrl.bool(ScalingShift) || (narrowImm && op.funct6(0)))
-    when(narrowImm) { assert(op.rvs1_data(4, 0) === op.rs1) }
+    assert(rvs2_eew === vd_eew +& narrow)
+    assert(narrow === (lowCounts || highCounts) && !(lowCounts && highCounts))
+    assert(!shift_arr.io.scaling || narrow)
+    when(narrow && op.funct3 === VectorConsts.OPIVI) { assert(op.rvs1_data(4, 0) === op.rs1) }
   }
-  shift_arr.io.shl       := ctrl.bool(ShiftsLeft)
+  shift_arr.io.shl       := RegNext(ctrl.bool(ShiftsLeft))
   shift_arr.io.signed    := io.pipe(0).bits.funct6(0)
   shift_arr.io.rm        := io.pipe(0).bits.vxrm
-  shift_arr.io.scaling   := ctrl.bool(ScalingShift)
+  shift_arr.io.scaling   := RegNext(ctrl.bool(ScalingShift))
 
   io.write.valid     := io.pipe(depth-1).valid
   io.write.bits.eg   := io.pipe(depth-1).bits.wvd_eg

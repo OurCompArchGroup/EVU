@@ -16,7 +16,8 @@ case object BitwisePipeFactory extends FunctionalUnitFactory {
     REDAND.VV, REDOR.VV, REDXOR.VV,
     // Zvbb
     ANDN.VV, ANDN.VX
-  ).flatMap(_.restrictSEW(0, 1, 2)).map(_.pipelined(1))
+  ).map(i => if (i.props.contains(WritesAsMask.Y)) i.append(ReadsVD.Y) else i)
+    .flatMap(_.restrictSEW(0, 1, 2)).map(_.pipelined(1))
   def generate(implicit p: Parameters) = new BitwisePipe()(p)
 }
 
@@ -38,10 +39,11 @@ class BitwisePipe(implicit p: Parameters) extends PipelinedFunctionalUnit(1)(p) 
 
   io.write.valid := io.pipe(0).valid
   io.write.bits.eg := io.pipe(0).bits.wvd_eg
-  io.write.bits.mask := Mux(io.pipe(0).bits.isOpm && !io.pipe(0).bits.acc,
-    io.pipe(0).bits.full_tail_mask,
-    FillInterleaved(8, io.pipe(0).bits.wmask))
+  io.write.bits.mask := FillInterleaved(8, io.pipe(0).bits.wmask)
   io.write.bits.data := out
+  when(io.pipe(0).bits.isOpm && !io.pipe(0).bits.acc) {
+    MaskResult.merge(io.write.bits, io.pipe(0).bits, out, io.pipe(0).bits.full_tail_mask)
+  }
 
   io.set_vxsat := false.B
   io.set_fflags.valid := false.B

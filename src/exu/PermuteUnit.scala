@@ -9,10 +9,9 @@ import freechips.rocketchip.tile._
 import xiangshan.evu.common._
 import xiangshan.evu.insns._
 
-// EvuSaturnSlide encodes VX, and EvuVectorBackend encodes VV/VI gathers.
-// None of them redirects a write to a different EG at execution time.
+// The sequencer chooses the destination EG before execution for all forms.
 case object PermuteUnitFactory extends FunctionalUnitFactory {
-  def insns = Seq(SLIDEUP.VX, SLIDEDOWN.VX, RGATHER_VV, RGATHER_VI)
+  def insns = Seq(SLIDEUP.VX, SLIDEDOWN.VX, RGATHER_VV, RGATHER_VI, RGATHER_VX)
     .flatMap(_.restrictSEW(0, 1, 2)).map(_.pipelined(1))
   def generate(implicit p: Parameters) = new PermuteUnit
 }

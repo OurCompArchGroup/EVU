@@ -86,7 +86,12 @@ class SegmentedFMAPipe(implicit p: Parameters) extends FMAPipe()(p) {
     widen.io.in := Mux(active, in, 0.U)
     widen.io.roundingMode := io.frm
     widen.io.detectTininess := hardfloat.consts.tininess_afterRounding
-    widen.io.out
+    // Internal precision expansion is not an architectural conversion.
+    // The recoded significand widens exactly; preserve its signaling bit
+    // so the FMA itself raises NV only for operands it actually consumes.
+    require(inT.sig < outT.sig && inT.exp < outT.exp)
+    Cat(widen.io.out(outT.recodedWidth-1, outT.sig-1),
+      in(inT.sig-2, 0), 0.U((outT.sig - inT.sig).W))
   }
 
   val sfma_valid = io.valid && io.eew === 2.U
@@ -239,8 +244,10 @@ case object FPFMAFactory extends FunctionalUnitFactory {
   val normalLatency = arithmeticDepth + 1
   val packLatency = arithmeticDepth + FPLowpConvertFactory.packLatency
   require(normalLatency < packLatency && packLatency <= (1 << PipelineStagesMinus1.width))
-  def arithmetic = Seq(FADD.VV, FSUB.VV, FMUL.VV, FMACC.VV, FREDUSUM.VV)
-    .flatMap(_.restrictSEW(1, 2)).map(_.pipelined(normalLatency))
+  private def sameWidth = (Seq(FADD, FSUB, FMUL, FMADD, FNMADD, FMSUB, FNMSUB, FMACC, FNMACC, FMSAC, FNMSAC)
+    .flatMap(op => Seq(op.VV, op.VF)) ++ Seq(FRSUB.VF, FREDUSUM.VV, FREDOSUM.VV))
+    .flatMap(_.restrictSEW(1, 2))
+  def arithmetic = (sameWidth ++ Seq(FWMACCBF16.VV, FWMACCBF16.VF)).map(_.pipelined(normalLatency))
   def insns = arithmetic :+ xiangshan.evu.EvuBlock.instruction(true).pipelined(packLatency)
   def generate(implicit p: Parameters) = new FPFMAPipe
 }
@@ -256,13 +263,11 @@ class FPFMAPipe(implicit p: Parameters)
 
   // Decode alongside the operand registers. A bubble cannot start a lane.
   private val ctrl = RegNext(Wire(new VectorDecodedControl(supported_insns, Seq(
-    FPAdd, FPMul, FPSwapVdV2, FPFMACmd))).decode(io.iss.op))
+    FPAdd, FPMul, FPFMACmd))).decode(io.iss.op))
 
   val vs1_eew = io.pipe(0).bits.rvs1_eew
   val vs2_eew = io.pipe(0).bits.rvs2_eew
   val vd_eew  = io.pipe(0).bits.vd_eew
-  val ctrl_widen_vs2 = vs2_eew =/= vd_eew
-  val ctrl_widen_vs1 = vs1_eew =/= vd_eew
 
   val laneCount = dLenB / 8
 
@@ -270,22 +275,30 @@ class FPFMAPipe(implicit p: Parameters)
   def packing(op: ExecuteMicroOpWithData): Bool = xiangshan.evu.EvuBlock.pack(op.funct3, op.funct6)
   // Only PACK uses OPIVV on this path. Register its classification alongside
   // the arithmetic controls, before the 16-way descriptor selection.
-  val packMultiply = RegNext(io.iss.op.funct3 === VectorConsts.OPIVV)
-  val descriptor = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(dLen / 32, UInt(32.W)))(io.pipe(0).bits.scalar(10,7))
+  val issue = io.iss.op
+  val packMultiply = RegNext(issue.funct3 === VectorConsts.OPIVV)
+  // Expand at the existing issue edge. Old vd already contains FP32 and
+  // advances a full row on each issue; only the multiplicands take halves.
+  val wideBF16 = issue.funct6 === OPFFunct6.fwmaccbf16.asUInt
+  def operand(row: UInt) = RegNext(Mux(wideBF16, BF16Row.expand(row, issue.eidx), row))
+  val src1 = operand(issue.rvs1_data)
+  val src2 = operand(issue.rvs2_data)
+  val descriptor = src1.asTypeOf(Vec(dLen / 32, UInt(32.W)))(io.pipe(0).bits.scalar(10,7))
 
-  val vec_rvs1 = io.pipe(0).bits.rvs1_data.asTypeOf(Vec(laneCount, UInt(64.W)))
-  val vec_rvs2 = io.pipe(0).bits.rvs2_data.asTypeOf(Vec(laneCount, UInt(64.W)))
+  val vec_rvs1 = src1.asTypeOf(Vec(laneCount, UInt(64.W)))
+  val vec_rvs2 = src2.asTypeOf(Vec(laneCount, UInt(64.W)))
   val vec_rvd = io.pipe(0).bits.rvd_data.asTypeOf(Vec(laneCount, UInt(64.W)))
 
-  // EvuVectorBackend emits equal-width FADD/FSUB, FMUL, FMACC and
-  // FREDUSUM. PACK is an FP32 multiply. FWCVT goes to FPConv, not here.
+  // For fused operations the sequencer steers the register names: port 2
+  // is the multiplicand, port 3 the addend. No data swap at the lane input.
   when(io.pipe(0).valid) {
     assert(packMultiply === packing(io.pipe(0).bits))
-    assert(!ctrl_widen_vs1 && !ctrl_widen_vs2, "Unexpected widening EVU FMA")
+    when(io.pipe(0).bits.opff6 === OPFFunct6.fwmaccbf16) {
+      assert(vs1_eew === 1.U && vs2_eew === 1.U && vd_eew === 2.U && io.pipe(0).bits.rvd_eew === 2.U)
+    }.otherwise { assert(vs1_eew === vd_eew && vs2_eew === vd_eew) }
     when(packMultiply) { assert(vd_eew === 2.U) }
     .otherwise {
       assert(ctrl.bool(FPAdd) || ctrl.bool(FPMul))
-      assert(!ctrl.bool(FPSwapVdV2), "Unexpected EVU FMA operand swap")
     }
   }
   private val packProducts = Wire(Vec(laneCount, UInt(64.W)))
@@ -323,9 +336,13 @@ class FPFMAPipe(implicit p: Parameters)
   io.write.valid := normalWrite
   io.write.bits.eg := ordinary.bits.wvd_eg
   io.write.bits.mask := FillInterleaved(8, ordinary.bits.wmask)
-  io.write.bits.data := RegEnable(rounded, capture)
+  // Final ordered sum, or no active input: copy acc[0] without an extra
+  // FP operation. The mask selects only the low SEW bits of the result.
+  val copySeed = ordinary.bits.acc_copy || ordinary.bits.acc_empty
+  val result = RegEnable(rounded, capture)
+  io.write.bits.data := Cat(result(dLen-1, 32), Mux(copySeed, ordinary.bits.rvs2_data(31, 0), result(31, 0)))
   io.set_fflags.valid := normalWrite
-  io.set_fflags.bits := RegEnable(maskedFlags, capture)
+  io.set_fflags.bits := Mux(copySeed, 0.U, RegEnable(maskedFlags, capture))
   // A PACK product can leave while the previous normal result writes back.
   val converting = mid.valid && packing(mid.bits)
   // FMA tokens advance every cycle, including bubbles. Carry the selected

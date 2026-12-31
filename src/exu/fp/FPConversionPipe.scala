@@ -8,8 +8,10 @@ import xiangshan.evu.common._
 import xiangshan.evu.insns._
 import yunsuan.vector.cvt.{ConvertFormat, ConvertParams, GenericConvert, NativeBF16Convert, SharedFiniteConvert}
 
-class LowPrecisionInstruction(entry: EvuLowPrecision.Entry) extends VectorInstruction {
-  val props = Seq(F6(entry.funct6.U(6.W)), F3(VectorConsts.OPIVV), SEW(2.U), SetsWMask.N) ++
+class LowPrecisionInstruction(entry: EvuLowPrecision.Entry, sew: Int = 2) extends VectorInstruction {
+  require(sew == 2 || (sew == 1 && entry.bf16Arithmetic))
+  val props = Seq(F6(entry.funct6.U(6.W)), F3(VectorConsts.OPIVV), SEW(sew.U),
+    if (entry.isConversion) SetsWMask.N else SetsWMask.Y) ++
     entry.subop.map(op => Seq(RS1(op.U(5.W)))).getOrElse(Seq(ReadsVS1.Y))
 }
 
@@ -39,6 +41,8 @@ case object FPBF16ConvertFactory extends FPConversionFactory {
   def entries = EvuLowPrecision.entries.filter(_.isBf16Conversion)
   def coreLatency = NativeBF16Convert.latency
   def rtlName = "FPBF16ConvertPipe"
+  override def insns = super.insns ++ Seq(FloatConvert(13, 1, widen = true),
+    FloatConvert(29, 1, narrow = true)).map(_.pipelined(latency))
 }
 
 /** One code per group, not one converter per lane. For a normal magnitude
@@ -109,19 +113,25 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val hits = entries.map(e => e.matches(input.funct6, input.rs1) -> e)
   def selected(pred: EvuLowPrecision.Entry => Boolean): Bool =
     hits.collect { case (hit, e) if pred(e) => hit }.foldLeft(false.B)(_ || _)
-  val decode = selected(_.decode)
+  val standard = bf16.B && input.funct3 === VectorConsts.OPFVV
+  val decode = Mux(standard, !input.rs1(4), selected(_.decode))
   val scaled = selected(_.scaled)
   val fp4 = selected(_.format == ConvertFormat.E2M1.id)
   val narrowWidths = entries.map(_.destinationBits).distinct.sorted.filterNot(_ == 32)
   private val earlyByteEnable = !bf16 && dLen == 512
-  private val layout = Pipe(ordinary.valid, VecInit(narrowWidths.map(w => selected(_.destinationBits == w))), host.coreLatency - 1)
+  private val layout = Pipe(ordinary.valid, VecInit(narrowWidths.map(w =>
+    Mux(standard, input.rs1(4), selected(_.destinationBits == w)))), host.coreLatency - 1)
   val narrow = RegEnable(layout.bits, layout.valid)
   val format = Mux1H(hits.collect {
     case (hit, e) if !hasOperandCvt || e.format != ConvertFormat.E2M1.id => hit -> e.format.U
   })
-  // Align the layouts in parallel. Only low payload bits depend on decode.
+  // Packed conversion always starts at lane zero of a 16-element group.
+  // Select whole slices instead of shifting 512 bits by a lane offset.
+  // BF16 also serves standard conversions; keep their element addressing.
+  private def groupBase(index: UInt): UInt =
+    if (earlyByteEnable) Cat(index(index.getWidth - 1, 4), 0.U(4.W)) else index
   def aligned(width: Int): UInt = input.rvs2_data >>
-    (input.eidx << log2Ceil(width))(log2Ceil(dLen) - 1, 0)
+    (groupBase(input.eidx) << log2Ceil(width))(log2Ceil(dLen) - 1, 0)
   val words = aligned(32)
   val payloadWidth = if (bf16) 16 else 8
   val payloads = aligned(payloadWidth)
@@ -141,7 +151,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
       core.io.fire := ordinary.valid
       core.io.src := src
       core.io.narrow := !decode
-      core.io.rm := 0.U
+      core.io.rm := Mux(standard, input.frm, 0.U)
       results(lane) := core.io.result
       flags(lane) := core.io.fflags
     } else {
@@ -161,12 +171,9 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
         core.io.format := format
         core.io.decode := decode
         val unit = Module(new SharedFiniteConvert)
-        val operandWord = input.rvs2_data(32 * lane + 31, 32 * lane)
-        val operandByte = input.rvs2_data(8 * lane + 7, 8 * lane)
-        val operandNibble = input.rvs2_data(4 * lane + 3, 4 * lane)
-        val operand = Mux(operandDecode, Mux(operandFP6, operandByte, operandNibble), operandWord)
-        val packedCvt = Mux(decode, nibble, word)
-        unit.io.src := RegEnable(Mux(packing, product, Mux(operandCvt, operand, packedCvt)), finiteFire)
+        val expand = Mux(operandCvt, operandDecode, decode)
+        val code = Mux(operandCvt && operandFP6, payload, nibble)
+        unit.io.src := RegEnable(Mux(packing, product, Mux(expand, code, word)), finiteFire)
         unit.io.factor := RegEnable(Mux(!packing && (operandCvt || scaled), core.io.factor, 127.U), finiteFire)
         unit.io.e2m1 := RegEnable(!operandCvt, finiteFire)
         unit.io.mode := RegEnable(Mux(operandCvt, operandMode, Mux(!packing && decode, 2.U, 0.U)), finiteFire)
@@ -184,7 +191,16 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     }
   }
   private val plan = if (earlyByteEnable) io.pipe(depth - 2) else output
-  private val plannedActive = VecInit.tabulate(count)(lane => plan.bits.eidx +& lane.U < plan.bits.vl)
+  private val plannedActive = VecInit.tabulate(count) { lane =>
+    val inRange = groupBase(plan.bits.eidx) +& lane.U < plan.bits.vl
+    if (bf16) {
+      val op = plan.bits
+      // A narrowed group occupies either half of a row. wmask is already
+      // aligned to that half and includes the predicate and the tail.
+      val half = Mux(op.eidx(log2Ceil(count)), op.wmask(dLenB/2+2*lane), op.wmask(2*lane))
+      Mux(op.funct3 === VectorConsts.OPFVV, Mux(op.rs1(4), half, op.wmask(4*lane)), inRange)
+    } else inRange
+  }
   val active = if (earlyByteEnable) RegEnable(plannedActive, plan.valid) else plannedActive
   def packedData(width: Int): UInt = VecInit((0 until count).map { lane =>
     Mux(active(lane), results(lane)(width - 1, 0), 0.U(width.W))
@@ -192,7 +208,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   val widths = narrowWidths :+ 32
   val sel = narrow.toSeq :+ !narrow.asUInt.orR
   val data = Mux1H(sel, narrowWidths.map(packedData) :+ results.asUInt)
-  val destOffset = Mux1H(sel, widths.map(w => output.bits.eidx << log2Ceil(w)))
+  val destOffset = Mux1H(sel, widths.map(w => groupBase(output.bits.eidx) << log2Ceil(w)))
   val shift = destOffset(log2Ceil(dLen) - 1, 0)
   io.write.valid := output.valid
   io.write.bits.eg := output.bits.wvd_eg
@@ -223,10 +239,10 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
       nibbleMask, FillInterleaved(4, plannedActive.asUInt)))
     val enables = if (hasOperandCvt) {
       val mode = EvuNative.operandMode(plan.bits.scalar)
-      val length = EvuNative.operandCount(plan.bits.scalar)
-      val nbytes = Mux(EvuNative.expands(mode), length << 2, Mux(mode(2), length, (length +& 1.U) >> 1))
+      val operandMask = Mux(EvuNative.expands(mode), FillInterleaved(4, plannedActive.asUInt),
+        Mux(mode(2), plannedActive.asUInt, nibbleMask))
       val scale = EvuNative.isScaleOp(plan.bits.funct3, plan.bits.funct6)
-      Mux(scale, 1.U, Mux(descriptor, VecInit.tabulate(dLenB)(i => i.U < nbytes).asUInt, ordinaryMask))
+      Mux(scale, 1.U, Mux(descriptor, operandMask, ordinaryMask))
     } else ordinaryMask
     val savedEnable = RegEnable(enables, plan.valid)
     io.write.bits.mask := FillInterleaved(8, savedEnable)
@@ -235,7 +251,7 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
     val complete = RegEnable(plan.bits.tail || part === 3.U, plan.valid)
     val current = packedData(8)(127, 0)
     val held = Seq.tabulate(3)(q => RegEnable(current, output.valid && bytes && !complete && quarter === q.U))
-    when(output.valid) { assert(output.bits.eidx(3, 0) === 0.U) }
+    when(ordinary.valid) { assert(input.eidx === groupBase(input.eidx)) }
     when(output.valid && bytes) {
       io.write.valid := complete
       io.write.bits.data := VecInit(held.zipWithIndex.map { case (saved, q) =>
@@ -245,27 +261,25 @@ class FPConversionPipe(host: FPConversionFactory)(implicit p: Parameters)
   }
   if (hasOperandCvt) {
     val outMode = EvuNative.operandMode(output.bits.scalar)
-    val outCount = EvuNative.operandCount(output.bits.scalar)
+    require(earlyByteEnable)
     val fp6 = outMode(2)
     val decode = EvuNative.expands(outMode)
     // WEM preserves every untouched byte. Only the upper half of an odd
     // final byte needs old D; never select an unrequested operand.
+    val old = Mux(output.bits.eidx(4), output.bits.rvd_data(127,64), output.bits.rvd_data(63,0))
     val nibbles = VecInit.tabulate(8) { b =>
-      val oldHigh = output.bits.rvd_data(8 * b + 7, 8 * b + 4)
-      val high = Mux(outCount === (2 * b + 1).U, oldHigh, results(2 * b + 1)(3, 0))
+      val oddEnd = active(2*b) && !active(2*b + 1)
+      val high = Mux(oddEnd, old(8 * b + 7, 8 * b + 4), results(2 * b + 1)(3, 0))
       Cat(high, results(2 * b)(3, 0))
     }.asUInt
     val bytes = VecInit(results.map(_(7,0))).asUInt
-    val nbytes = Mux(decode, outCount << 2, Mux(fp6, outCount, (outCount +& 1.U) >> 1))
     val scaleCode = MxScaleCode(makeScale, input.rvs2_data(31, 0), EvuNative.mode(input.scalar))
     when(EvuNative.isScaleOp(output.bits.funct3, output.bits.funct6)) {
       io.write.bits.data := scaleCode
-      if (!earlyByteEnable) io.write.bits.mask := "hff".U
       io.set_fflags.bits := 0.U
     }.elsewhen(EvuNative.isConvertOp(output.bits.funct3, output.bits.funct6)) {
-      io.write.bits.data := Mux(decode, results.asUInt, Mux(fp6, bytes, nibbles))
-      if (!earlyByteEnable) io.write.bits.mask := FillInterleaved(8, VecInit((0 until dLenB).map(i => i.U < nbytes)).asUInt)
-      io.set_fflags.bits := (0 until 16).map(i => Mux(i.U < outCount, flags(i), 0.U)).reduce(_ | _)
+      // Only bytes 0..7 or 8..15 are enabled on each packed issue.
+      io.write.bits.data := Mux(decode, results.asUInt, Mux(fp6, bytes, Fill(2, nibbles)))
     }
   }
   io.set_vxsat := false.B

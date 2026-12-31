@@ -27,9 +27,10 @@ object EvuOpClass {
     when(f6 === OPFFunct6.fmul) { id := Mux(e0, 6.U, 0.U) }
       .elsewhen(f6.isOneOf(OPFFunct6.fadd, OPFFunct6.fsub, OPFFunct6.frsub)) { id := Mux(e0, 7.U, 1.U) }
       .elsewhen(f6 === OPFFunct6.fmax) { id := Mux(e0, 8.U, 2.U) }
-      .elsewhen(f6 === OPFFunct6.funary1 && op.rs1 === FEXP2_V.selector.U) { id := Mux(e0, 9.U, 3.U) }
+      .elsewhen(f6 === OPFFunct6.funary1 && FEXP2_V.matches(op.rs1)) { id := Mux(e0, 9.U, 3.U) }
       .elsewhen(f6.isOneOf(OPFFunct6.fmadd, OPFFunct6.fnmadd, OPFFunct6.fmsub, OPFFunct6.fnmsub,
-        OPFFunct6.fmacc, OPFFunct6.fnmacc, OPFFunct6.fmsac, OPFFunct6.fnmsac)) { id := Mux(e0, 10.U, 4.U) }
+        OPFFunct6.fmacc, OPFFunct6.fnmacc, OPFFunct6.fmsac, OPFFunct6.fnmsac,
+        OPFFunct6.fwmaccbf16)) { id := Mux(e0, 10.U, 4.U) }
       .elsewhen(e0) { id := 10.U }
     when(op.acc) {
       id := Mux(f6.isOneOf(OPFFunct6.fredusum, OPFFunct6.fredosum, OPFFunct6.fwredusum, OPFFunct6.fwredosum),
@@ -62,10 +63,10 @@ object EvuOpClass {
     })) else 0.U
     val conversion = EvuLowPrecision.backend(op.funct3, op.funct6, op.rs1) &&
       !EvuLowPrecision.arithmeticBackend(op.funct3, op.funct6)
-    // Descriptor commands use a full EG internally, even for a partial conversion.
+    // Count conversion lanes on this issue only, including partial groups.
     // A dot produces one FP32 accumulator, including a partial K group.
     val lanes = Mux(conversion, lowp, ordinary)
-    if (sew == 2) Mux(EvuNative.isConvertOp(op.funct3, op.funct6), EvuNative.operandCount(op.scalar),
+    if (sew == 2) Mux(EvuNative.isConvertOp(op.funct3, op.funct6), lowp,
       Mux(EvuNative.usesDescriptor(op.funct3), 1.U, lanes)) else lanes
   }
 }

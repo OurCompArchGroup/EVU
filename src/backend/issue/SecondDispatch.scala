@@ -49,10 +49,10 @@ class SecondDispatch(paths: Seq[VXIssuePathParams])(implicit p: Parameters)
         !inst.vconfig.vtype.vill && !inst.vconfig.vtype.vlmul_sign &&
         inst.vconfig.vtype.vlmul_mag === 0.U && inst.emul === 0.U &&
         inst.sew === 2.U && inst.vconfig.vl <= (vLen / 32).U
-    val dec = new VectorDecoder(io.incoming, table, Seq(PathId, ReadsVS1, ReadsVS2))
+    val dec = new VectorDecoder(io.incoming, table, Seq(PathId, ReadsVS1, ReadsVS2, UsesMerge))
     io.decoded.path := Mux(single(io.incoming) && dec.matched, UIntToOH(dec.uint(PathId), paths.size), 0.U)
     io.decoded.vs1 := dec.bool(ReadsVS1)
-    io.decoded.vs2 := dec.bool(ReadsVS2)
+    io.decoded.vs2 := dec.bool(ReadsVS2) && !dec.bool(UsesMerge) // single() excludes masked merges
     val a = io.head
     val b = io.second.bits
     val aPath = io.aClass.path

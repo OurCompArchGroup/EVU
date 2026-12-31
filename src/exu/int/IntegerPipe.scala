@@ -178,9 +178,7 @@ case object IntegerPipeFactory extends FunctionalUnitFactory {
 
   def baseInsns = Seq(
     ADD.VV, ADD.VX, ADD.VI, SUB.VV, SUB.VX, RSUB.VX, RSUB.VI,
-    ADC.VV, ADC.VX, ADC.VI, MADC.VV, MADC.VX, MADC.VI,
-    SBC.VV, SBC.VX, MSBC.VV, MSBC.VX,
-    NEXT.VV, // TODO these don't support all SEWs
+    IntegerExtend,
     MSEQ.VV, MSEQ.VX, MSEQ.VI, MSNE.VV, MSNE.VX, MSNE.VI,
     MSLTU.VV, MSLTU.VX, MSLT.VV, MSLT.VX,
     MSLEU.VV, MSLEU.VX, MSLEU.VI, MSLE.VV, MSLE.VX, MSLE.VI,
@@ -188,8 +186,6 @@ case object IntegerPipeFactory extends FunctionalUnitFactory {
     MINU.VV, MINU.VX, MIN.VV, MIN.VX,
     MAXU.VV, MAXU.VX, MAX.VV, MAX.VX,
     MERGE.VV, MERGE.VX, MERGE.VI,
-    AADDU.VV, AADDU.VX, AADD.VV, AADD.VX,
-    ASUBU.VV, ASUBU.VX, ASUB.VV, ASUB.VX,
     REDSUM.VV,
     REDMINU.VV, REDMIN.VV, REDMAXU.VV, REDMAX.VV,
     FMERGE.VF,
@@ -207,7 +203,8 @@ case object IntegerPipeFactory extends FunctionalUnitFactory {
     SSUBU.VV, SSUBU.VX, SSUB.VV, SSUB.VX,
   )
 
-  def insns = ((baseInsns ++ satInsns).flatMap(_.restrictSEW(0, 1, 2)) ++ wideningInsns).map(_.pipelined(2))
+  def insns = ((baseInsns ++ satInsns).map(i => if (i.props.contains(WritesAsMask.Y)) i.append(ReadsVD.Y) else i)
+    .flatMap(_.restrictSEW(0, 1, 2)) ++ wideningInsns).map(_.pipelined(2))
 
   def generate(implicit p: Parameters) = new IntegerPipe()(p)
 }
@@ -248,15 +245,6 @@ class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) 
   )).decode(io.iss.op)
 
   val ctrl = RegEnable(iss_ctrl, io.iss.valid)
-  // EVU has no RSUB, averaging, carry-in, merge or mask-producing ALU
-  // command. MAX and REDMAX still need Swap12 on the compare path only.
-  // Adder controls are don't-cares for MIN/MAX and extensions.
-  when(io.iss.valid) {
-    assert(!iss_ctrl.bool(WritesAsMask) && !iss_ctrl.bool(UsesMerge))
-    when(!iss_ctrl.bool(UsesMinMax) && !iss_ctrl.bool(UsesNarrowingSext)) {
-      assert(!iss_ctrl.bool(Swap12) && !iss_ctrl.bool(Averaging) && !iss_ctrl.bool(CarryIn))
-    }
-  }
   // ExecutionUnit registers this issue into pipe(0) on the same edge. Keep
   // widening selection alongside ctrl so EEW comparison precedes that edge.
   val widen_vs1 = RegEnable(io.iss.op.rvs1_eew < io.iss.op.vd_eew, io.iss.valid)
@@ -283,13 +271,9 @@ class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) 
   val add_carry = Wire(Vec(dLenB, UInt(1.W)))
   val add_out = Wire(Vec(dLenB, UInt(8.W)))
 
-  val carryborrow_res = VecInit.tabulate(3)({ eew =>
-    Fill(1 << eew, VecInit(add_carry.grouped(1 << eew).map(_.last).toSeq).asUInt)
-  })(rvs1_eew)
-
   val adder_arr = Module(new AdderArray(dLenB))
-  adder_arr.io.in1 := Mux(widen_vs1, narrow_vs1, rvs1_bytes)
-  adder_arr.io.in2 := Mux(widen_vs2, narrow_vs2, rvs2_bytes)
+  adder_arr.io.in1 := Mux(widen_vs1, narrow_vs1, in1_bytes)
+  adder_arr.io.in2 := Mux(widen_vs2, narrow_vs2, in2_bytes)
   adder_arr.io.incr.foreach(_ := false.B)
   adder_arr.io.avg := false.B
   adder_arr.io.eew := vd_eew
@@ -311,7 +295,8 @@ class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) 
   cmp_arr.io.inv    := io.pipe(0).bits.funct6(0)
   val minmax_out = VecInit(rvs1_bytes.zip(rvs2_bytes).zip(cmp_arr.io.minmax.asBools).map { case ((v1, v2), s) => Mux(s, v2, v1) }).asUInt
 
-  val mask_out = Fill(8, Mux(ctrl.bool(UsesCmp), cmp_arr.io.result, carryborrow_res ^ Fill(dLenB, ctrl.bool(DoSub))))
+  val select = VecInit.tabulate(3)(e => FillInterleaved(1 << e, io.pipe(0).bits.rmask)(dLenB-1,0))(vd_eew)
+  val merge = VecInit.tabulate(dLenB)(i => Mux(select(i), rvs1_bytes(i), rvs2_bytes(i))).asUInt
 
   val sat_arr = Module(new SaturatedSumArray(dLenB))
   sat_arr.io.carry    := RegEnable(add_carry, io.pipe(0).valid && ctrl.bool(UsesSat))
@@ -344,6 +329,8 @@ class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) 
   }}.flatten)
 
   val outs = Seq(
+    (ctrl.bool(UsesMerge)                , merge),
+    (ctrl.bool(UsesCmp)                  , Fill(8, cmp_arr.io.result)),
     (ctrl.bool(UsesNarrowingSext)        , narrowing_ext_out),
     (ctrl.bool(UsesMinMax)               , minmax_out),
   )
@@ -361,6 +348,8 @@ class IntegerPipe(implicit p: Parameters) extends PipelinedFunctionalUnit(2)(p) 
   io.write.bits.eg   := wb.wvd_eg
   io.write.bits.mask := FillInterleaved(8, wb.wmask)
   io.write.bits.data := Mux(saturating, sat_out, result)
+  val compare = RegEnable(ctrl.bool(UsesCmp), io.pipe(0).valid)
+  when(compare) { MaskResult.write(io.write.bits, wb, result) }
 
   io.set_vxsat := io.pipe(1).valid && saturating && (sat_arr.io.set_vxsat & wb.wmask).orR
   io.set_fflags.valid := false.B
